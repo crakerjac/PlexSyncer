@@ -343,8 +343,9 @@ async function renderList() {
       : '<div class="empty"><h3>Nothing to show</h3></div>';
   }
   const rail = lib.type !== 'playlist' && items.length > 12
-    ? `<nav class="rail" aria-label="Jump to letter">${['#', ...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'].map((L) => `<button data-act="jump" data-l="${L}" ${present.has(L) ? '' : 'disabled'}>${L}</button>`).join('')}</nav>`
+    ? `<nav class="rail" aria-label="Jump to letter">${LETTERS.map((L) => `<button data-act="jump" data-l="${L}" class="${present.has(L) ? '' : 'none'}" aria-label="Jump to ${L === '#' ? 'numbers' : L}">${L}</button>`).join('')}</nav>`
     : '';
+  wrap.classList.toggle('has-rail', !!rail);
   wrap.innerHTML = `<div class="list ${cls}">${head}${body}</div>${rail}`;
 }
 
@@ -390,8 +391,52 @@ function toggleItem(i, on) {
     on ? set.add(title) : set.delete(title);
   }
   setDirty();
-  renderList();
+  const box = document.querySelector(`.check[data-i="${i}"]`);
+  const row = box && box.closest('.row');
+  if (!row || S.filter === 'queue') { renderList(); return; }
+  // Re-render just this row: with libraries of 1,000+ items a full redraw is slow on phones.
+  const tmp = document.createElement('div');
+  tmp.innerHTML = rowHtml(type, S.rows[i].item, row.dataset.letter || null);
+  row.replaceWith(tmp.firstElementChild);
+  renderTabs();
 }
+
+// ── Letter rail (desktop click, phone tap or drag) ──────────────────────────
+const LETTERS = ['#', ...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'];
+
+function jumpTo(L, smooth) {
+  const want = LETTERS.indexOf(L);
+  // An empty letter jumps to the next letter that has titles (or the last one).
+  const rows = [...document.querySelectorAll('.row[data-letter]')];
+  const row = rows.find((r) => LETTERS.indexOf(r.dataset.letter) >= want) || rows[rows.length - 1];
+  if (row) row.scrollIntoView({ behavior: smooth ? 'smooth' : 'auto', block: 'start' });
+}
+
+function railBubble(L) {
+  let b = $('#rail-bubble');
+  if (!b) { b = document.createElement('div'); b.id = 'rail-bubble'; b.setAttribute('aria-hidden', 'true'); document.body.appendChild(b); }
+  clearTimeout(S.timers.bubble);
+  if (L) { b.textContent = L; b.classList.add('on'); }
+  else S.timers.bubble = setTimeout(() => b.classList.remove('on'), 350);
+}
+
+function railTouch(e) {
+  const t = e.touches[0];
+  if (!t) return;
+  const el = document.elementFromPoint(t.clientX, t.clientY);
+  const btn = el && el.closest('.rail button');
+  if (!btn) return;
+  e.preventDefault(); // scrub the rail instead of scrolling the page
+  if (btn.dataset.l !== S.railLetter) {
+    S.railLetter = btn.dataset.l;
+    railBubble(S.railLetter);
+    jumpTo(S.railLetter, false);
+  }
+}
+document.addEventListener('touchstart', (e) => { if (e.target.closest('.rail')) { S.railLetter = null; railTouch(e); } }, { passive: false });
+// touchmove keeps the touchstart element as its target, so this only fires for drags that began on the rail
+document.addEventListener('touchmove', (e) => { if (e.target.closest('.rail')) railTouch(e); }, { passive: false });
+document.addEventListener('touchend', () => { if (S.railLetter) { S.railLetter = null; railBubble(null); S.railTapped = Date.now(); } });
 
 // ── Queue ────────────────────────────────────────────────────────────────────
 function renderQueue() {
@@ -464,6 +509,8 @@ function renderMobileBar() {
     ${incompat ? `<div class="callout">${icon('bolt')}<span>${plural(incompat, 'file')} may not play. <button data-act="optimize">Optimize</button></span></div>` : ''}
     <div class="q-meta">${S.dirty ? '<span style="color:#F5C26B">● Unsaved changes</span>' : '<span>All changes saved</span>'}<span>${info.last_sync ? 'Last synced ' + esc(ago(info.last_sync.finished)) : ''}</span></div>
     <button class="btn primary big" data-act="sync" ${S.app.running_job ? 'disabled' : ''}>Save &amp; sync</button>`;
+  // the phone letter rail stops just above this bar, whose height varies
+  document.documentElement.style.setProperty('--bar-h', `${el.offsetHeight || 136}px`);
 }
 
 function removeFromQueue(qi) {
@@ -894,11 +941,10 @@ document.addEventListener('click', async (e) => {
     case 'filter': S.filter = el.dataset.f; renderList(); break;
     case 'mtab': S.mtab = el.dataset.tab; renderMain(); break;
     case 'add': toggleItem(i, true); break;
-    case 'jump': {
-      const row = document.querySelector(`.row[data-letter="${el.dataset.l}"]`);
-      if (row) row.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    case 'jump':
+      // touch already jumped on touchstart; ignore the synthetic click that follows
+      if (!S.railTapped || Date.now() - S.railTapped > 600) jumpTo(el.dataset.l, false);
       break;
-    }
     case 'sheet': openModeSheet(S.rows[i].title, S.rows[i].item); break;
     case 'sheet-q': {
       const { title } = S.qrows[Number(el.dataset.qi)];
