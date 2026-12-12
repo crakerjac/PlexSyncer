@@ -1,0 +1,1022 @@
+/* PlexSyncer web UI — vanilla JS, no build step. Talks to plexsyncer_web.py. */
+'use strict';
+
+// ── Helpers ──────────────────────────────────────────────────────────────────
+const $ = (sel, root = document) => root.querySelector(sel);
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const plural = (n, word, many) => `${n} ${n === 1 ? word : (many || word + 's')}`;
+
+async function api(method, path, body) {
+  const res = await fetch(path, {
+    method,
+    headers: body !== undefined ? { 'Content-Type': 'application/json' } : {},
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  let data = null;
+  try { data = await res.json(); } catch (_) { /* empty body */ }
+  if (!res.ok) throw new Error((data && data.error) || `${res.status} ${res.statusText}`);
+  return data;
+}
+
+const ICONS = {
+  gear: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>',
+  search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
+  x: '<path d="M18 6 6 18M6 6l12 12"/>',
+  check: '<path d="m5 12 5 5L20 7"/>',
+  back: '<path d="m15 18-6-6 6-6"/>',
+  sync: '<path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/>',
+  bolt: '<path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/>',
+  trash: '<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/>',
+  alert: '<path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/>',
+  stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
+};
+const icon = (name, cls = '') => `<svg class="i ${cls}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name]}</svg>`;
+const LOGO = '<svg width="34" height="34" viewBox="0 0 34 34" aria-hidden="true"><rect x="2" y="7" width="30" height="20" rx="4" fill="none" stroke="#34D3BF" stroke-width="2"/><circle cx="11" cy="17" r="3.5" fill="none" stroke="#34D3BF" stroke-width="2"/><circle cx="23" cy="17" r="3.5" fill="none" stroke="#34D3BF" stroke-width="2"/><path d="M11 13.5h12" stroke="#34D3BF" stroke-width="2"/></svg>';
+
+function fmtGB(gb) {
+  if (gb == null) return '—';
+  if (gb < 1) return `${Math.round(gb * 1024)} MB`;
+  return `${gb.toFixed(1)} GB`;
+}
+function ago(iso) {
+  if (!iso) return '';
+  const s = (Date.now() - new Date(iso).getTime()) / 1000;
+  if (s < 60) return 'just now';
+  if (s < 3600) return `${Math.round(s / 60)} min ago`;
+  if (s < 86400) return `${Math.round(s / 3600)} h ago`;
+  return `${Math.round(s / 86400)} d ago`;
+}
+function toast(msg, bad = false) {
+  const el = document.createElement('div');
+  el.className = 'toast' + (bad ? ' bad' : '');
+  el.textContent = msg;
+  $('#toasts').appendChild(el);
+  setTimeout(() => el.remove(), bad ? 6000 : 3000);
+}
+const sortKey = (t) => (t || '').toLowerCase().replace(/^(the|a|an) /, '');
+const letterOf = (t) => { const c = sortKey(t).charAt(0).toUpperCase(); return /[A-Z]/.test(c) ? c : '#'; };
+
+// ── State ────────────────────────────────────────────────────────────────────
+const S = {
+  app: null,            // /api/state
+  slot: null,           // active device (slot) name
+  sel: { movies: new Set(), shows: {}, playlists: new Set() },
+  dirty: false,
+  libs: [], playlistsCount: 0, activeLib: null,
+  items: {},            // library key -> {type, items}
+  search: '', filter: 'all', mtab: 'queue',
+  rows: [],             // row index -> {type, title, item}
+  qrows: [],            // queue index -> {type, title}
+  timers: {},
+};
+
+const slotInfo = () => S.app.slots.find((s) => s.name === S.slot);
+const selCount = () => S.sel.movies.size + Object.keys(S.sel.shows).length + S.sel.playlists.size;
+const modes = () => S.app.sync_modes;
+
+function cfgToLabel(cfg) {
+  if (!cfg) return 'Next unwatched';
+  if (cfg.mode === 'seasons') return 'Season(s)';
+  const m = modes().find((x) => x.cfg.mode === cfg.mode && x.cfg.count === cfg.count);
+  return m ? m.label : 'Next unwatched';
+}
+function modeSummary(cfg) {
+  if (cfg && cfg.mode === 'seasons') {
+    const s = [].concat(cfg.season || []);
+    if (!s.length) return 'Seasons — none picked';
+    return (s.length === 1 ? 'Season ' : 'Seasons ') + s.join(', ');
+  }
+  return cfgToLabel(cfg);
+}
+const parseSeasons = (raw) => [...new Set(String(raw).split(/[\s,]+/).filter((x) => /^\d+$/.test(x)).map(Number))].sort((a, b) => a - b);
+
+function setDirty(v = true) {
+  S.dirty = v;
+  renderQueue();
+  renderMobileBar();
+}
+
+// ── Boot & routing ───────────────────────────────────────────────────────────
+async function boot() {
+  try {
+    S.app = await api('GET', '/api/state');
+  } catch (e) {
+    $('#app').innerHTML = `<div class="boot">Can't reach the PlexSyncer server: ${esc(e.message)}</div>`;
+    return;
+  }
+  const remembered = localStorage.getItem('plexsyncer.slot');
+  const names = S.app.slots.map((s) => s.name);
+  if (names.length) await loadSlot(names.includes(remembered) ? remembered : names[0], false);
+  window.addEventListener('hashchange', route);
+  route();
+  S.timers.state = setInterval(refreshState, 20000);
+}
+
+function route() {
+  clearInterval(S.timers.poll);
+  closeSheet();
+  const h = location.hash;
+  if (h.startsWith('#/settings')) renderSettings();
+  else if (h.startsWith('#/job/')) renderJob(h.slice(6));
+  else if (h.startsWith('#/optimize')) renderOptimizeStatus();
+  else renderMain();
+  window.scrollTo(0, 0);
+}
+
+async function refreshState() {
+  try {
+    S.app = await api('GET', '/api/state');
+  } catch (_) { return; }
+  if (!location.hash || location.hash === '#/') {
+    const d = $('#devices'); if (d) d.outerHTML = devicesHtml();
+    const b = $('#banners'); if (b) b.innerHTML = bannersHtml();
+    renderQueue();
+  }
+}
+
+async function loadSlot(name, render = true) {
+  const data = await api('GET', `/api/slots/${encodeURIComponent(name)}`);
+  S.slot = name;
+  localStorage.setItem('plexsyncer.slot', name);
+  const sel = data.selections;
+  S.sel = { movies: new Set(sel.movies), shows: { ...sel.shows }, playlists: new Set(sel.playlists) };
+  S.dirty = false;
+  S.items = {};
+  S.libs = [];
+  S.activeLib = null;
+  if (render) renderMain();
+}
+
+async function switchSlot(name) {
+  if (name === S.slot) return;
+  if (S.dirty) {
+    const ok = await save(true);
+    if (!ok) return;
+    toast(`Saved ${S.slot} before switching`);
+  }
+  await loadSlot(name);
+}
+
+window.addEventListener('beforeunload', (e) => {
+  if (S.dirty) { e.preventDefault(); e.returnValue = ''; }
+});
+
+// ── Header & banners ─────────────────────────────────────────────────────────
+function headerHtml() {
+  const a = S.app;
+  const status = a.connected
+    ? `<span class="dot"></span>${esc(a.server_name)}`
+    : `<span class="dot off"></span>Not connected`;
+  return `<header class="topbar">
+    <a class="brand" href="#/">${LOGO}<span><span class="brand-name">PlexSyncer</span><span class="brand-sub">${status}</span></span></a>
+    ${devicesHtml()}
+    ${a.slots.length ? `<select class="input device-select" id="device-select" aria-label="Device">${a.slots.map((s) => `<option value="${esc(s.name)}" ${s.name === S.slot ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select>` : ''}
+    <button class="icon-btn" data-act="settings" aria-label="Settings" title="Settings">${icon('gear')}</button>
+  </header>`;
+}
+
+function devicesHtml() {
+  const chips = S.app.slots.map((s) => {
+    const sub = s.count ? `${plural(s.count, 'item')} · ${s.size_gb != null ? fmtGB(s.size_gb) : 'not synced'}` : 'Empty';
+    return `<button class="device" data-act="slot" data-slot="${esc(s.name)}" aria-current="${s.name === S.slot}"><b>${esc(s.name)}</b><small>${esc(sub)}</small></button>`;
+  }).join('');
+  return `<nav class="devices" id="devices" aria-label="Devices">${chips}<button class="device add" data-act="add-device">+ Add device</button></nav>`;
+}
+
+function bannersHtml() {
+  const a = S.app;
+  const out = [];
+  if (!a.connected) {
+    out.push(`<div class="banner bad"><div class="grow"><b>Can't reach Plex</b><div class="sub">${esc(a.error || 'Check the server address and token.')}</div></div><button class="btn sm" data-act="settings">Open settings</button><button class="btn sm ghost" data-act="reconnect">Retry</button></div>`);
+  } else if (!a.config.sync_root) {
+    out.push(`<div class="banner warn"><div class="grow"><b>Choose a sync folder</b><div class="sub">PlexSyncer needs a folder on the same drive as your media before it can save or sync.</div></div><button class="btn sm" data-act="settings">Open settings</button></div>`);
+  }
+  if (a.running_job) {
+    const j = a.running_job;
+    const what = j.kind === 'optimize_scan' ? 'Checking codecs' : j.kind.startsWith('optimize') ? 'Optimizing' : 'Syncing';
+    out.push(`<div class="banner ok"><span class="spinner"></span><div class="grow"><b>${what} ${esc(j.slot)}…</b></div><a class="btn sm" href="#/job/${esc(j.id)}">View progress</a></div>`);
+  }
+  const st = a.optimize_status;
+  if (st && !(a.running_job && a.running_job.kind.startsWith('optimize'))) {
+    if (st.state === 'running') {
+      out.push(`<div class="banner warn">${icon('bolt')}<div class="grow"><b>Optimizing ${esc(st.slot)}</b> — ${esc(st.current_item || '…')}<div class="sub">${st.transcoded || 0} done, ${st.failed || 0} failed · started ${esc((st.started || '').slice(0, 16).replace('T', ' '))} UTC</div></div><a class="btn sm" href="#/optimize">View progress</a></div>`);
+    } else if (st.state === 'interrupted') {
+      out.push(`<div class="banner warn">${icon('alert')}<div class="grow"><b>Last optimization was interrupted</b><div class="sub">Finished files are kept. Run Optimize again to resume.</div></div><a class="btn sm" href="#/optimize">View log</a><button class="btn sm ghost" data-act="dismiss-opt">Dismiss</button></div>`);
+    } else if (st.state === 'complete') {
+      const failed = st.final_failed || 0;
+      const cancelled = !!st.cancelled;
+      const cls = failed ? 'warn' : 'ok';
+      const title = cancelled ? 'Optimization canceled' : failed ? `Optimization finished — ${plural(failed, 'file')} failed` : 'Optimization complete';
+      out.push(`<div class="banner ${cls}">${icon(failed ? 'alert' : 'check')}<div class="grow"><b>${title}</b></div><a class="btn sm" href="#/optimize">View log</a><button class="btn sm ghost" data-act="dismiss-opt">Dismiss</button></div>`);
+    }
+  }
+  return out.join('');
+}
+
+// ── Main view ────────────────────────────────────────────────────────────────
+async function renderMain() {
+  const a = S.app;
+  document.title = S.slot ? `${S.slot} · PlexSyncer` : 'PlexSyncer';
+  if (!a.slots.length) {
+    $('#app').innerHTML = `${headerHtml()}<div id="banners">${bannersHtml()}</div>
+      <div class="page"><div class="card empty"><h3>Add your first device</h3><p>A device is a phone or tablet that gets its own folder of synced media.</p><button class="btn primary" data-act="add-device">+ Add device</button></div></div>`;
+    return;
+  }
+  $('#app').innerHTML = `${headerHtml()}
+    <div id="banners">${bannersHtml()}</div>
+    <div class="mobile-tabs" role="tablist">
+      <button class="tab" role="tab" data-act="mtab" data-tab="queue" aria-selected="${S.mtab === 'queue'}">Queue · <span id="mt-count">${selCount()}</span></button>
+      <button class="tab" role="tab" data-act="mtab" data-tab="browse" aria-selected="${S.mtab === 'browse'}">Browse</button>
+    </div>
+    <div class="layout" data-mtab="${S.mtab}">
+      <section class="browser" aria-label="Library">
+        <label class="search">${icon('search')}<input id="search" type="search" placeholder="Search movies, shows, playlists…" aria-label="Search all libraries" value="${esc(S.search)}" autocomplete="off"><span class="kbd">/</span></label>
+        <div class="toolbar"><div class="tabs" role="tablist" aria-label="Libraries" id="lib-tabs"></div><div class="chips" id="filters"></div></div>
+        <div class="list-wrap" id="list-wrap"><div class="list"><div class="empty"><span class="spinner" style="display:inline-block"></span></div></div></div>
+      </section>
+      <aside class="queue" id="queue" aria-label="Sync queue"></aside>
+    </div>
+    <div class="mobile-bar" id="mobile-bar"></div>
+    <div class="footer">PlexSyncer ${esc(a.version)}</div>`;
+  renderQueue();
+  renderMobileBar();
+  if (!a.connected) {
+    $('#list-wrap').innerHTML = `<div class="list"><div class="empty"><h3>Not connected to Plex</h3><p>Your queue is shown, but browsing needs a connection.</p></div></div>`;
+    return;
+  }
+  try {
+    if (!S.libs.length) {
+      const r = await api('GET', `/api/libraries?slot=${encodeURIComponent(S.slot)}`);
+      S.libs = r.libraries;
+      S.playlistsCount = r.playlists;
+    }
+    const keys = S.libs.map((l) => l.key).concat(S.playlistsCount ? ['playlists'] : []);
+    if (!keys.includes(S.activeLib)) S.activeLib = keys[0] || null;
+    renderTabs();
+    await renderList();
+  } catch (e) {
+    $('#list-wrap').innerHTML = `<div class="list"><div class="empty"><h3>Couldn't load libraries</h3><p>${esc(e.message)}</p></div></div>`;
+  }
+}
+
+function renderTabs() {
+  const tabs = S.libs.map((l) => ({ key: l.key, title: l.title }));
+  if (S.playlistsCount) tabs.push({ key: 'playlists', title: 'Playlists' });
+  $('#lib-tabs').innerHTML = tabs.map((t) => {
+    const n = S.items[t.key] ? S.items[t.key].items.length : (t.key === 'playlists' ? S.playlistsCount : '');
+    return `<button class="tab" role="tab" data-act="lib" data-key="${esc(t.key)}" aria-selected="${!S.search && t.key === S.activeLib}">${esc(t.title)}${n !== '' ? `<span class="n">${n}</span>` : ''}</button>`;
+  }).join('');
+  const active = S.items[S.activeLib];
+  const isShow = active && active.type === 'show';
+  const inQueue = active ? active.items.filter((it) => isSelected(active.type, it.title)).length : 0;
+  $('#filters').innerHTML = `
+    <button class="chip" data-act="filter" data-f="all" aria-pressed="${S.filter === 'all'}">All</button>
+    <button class="chip" data-act="filter" data-f="queue" aria-pressed="${S.filter === 'queue'}">In queue${active ? ` · ${inQueue}` : ''}</button>
+    ${isShow ? `<button class="chip" data-act="filter" data-f="unwatched" aria-pressed="${S.filter === 'unwatched'}">Has unwatched</button>` : ''}`;
+}
+
+async function ensureItems(key) {
+  if (!S.items[key]) {
+    S.items[key] = await api('GET', `/api/libraries/${encodeURIComponent(key)}/items?slot=${encodeURIComponent(S.slot)}`);
+    renderQueue(); // queue shows years / item counts once the library is known
+  }
+  return S.items[key];
+}
+
+function isSelected(type, title) {
+  if (type === 'show') return title in S.sel.shows;
+  if (type === 'movie') return S.sel.movies.has(title);
+  return S.sel.playlists.has(title);
+}
+
+function applyFilter(type, items) {
+  if (S.filter === 'queue') return items.filter((it) => isSelected(type, it.title));
+  if (S.filter === 'unwatched' && type === 'show') return items.filter((it) => it.unwatched > 0);
+  return items;
+}
+
+async function renderList() {
+  const wrap = $('#list-wrap');
+  if (!wrap) return;
+  S.rows = [];
+  const q = S.search.trim().toLowerCase();
+  if (q) {
+    const keys = S.libs.map((l) => l.key).concat(S.playlistsCount ? ['playlists'] : []);
+    await Promise.all(keys.map(ensureItems));
+    let groups = '';
+    let total = 0;
+    for (const key of keys) {
+      const lib = S.items[key];
+      const hits = lib.items.filter((it) => it.title.toLowerCase().includes(q));
+      if (!hits.length) continue;
+      total += hits.length;
+      const name = key === 'playlists' ? 'Playlists' : S.libs.find((l) => l.key === key).title;
+      groups += `<div class="group-head">${esc(name)} · ${hits.length}</div>` + hits.map((it) => rowHtml(lib.type, it)).join('');
+    }
+    renderTabs();
+    wrap.innerHTML = `<div class="list">${total ? groups : `<div class="empty"><h3>No matches</h3><p>Nothing in your libraries matches “${esc(S.search)}”.</p></div>`}</div>`;
+    return;
+  }
+  if (!S.activeLib) {
+    wrap.innerHTML = '<div class="list"><div class="empty"><h3>No libraries</h3><p>All libraries are hidden. Turn some on in Settings → Libraries.</p></div></div>';
+    return;
+  }
+  const lib = await ensureItems(S.activeLib);
+  renderTabs();
+  const items = applyFilter(lib.type, lib.items);
+  const cls = lib.type === 'show' ? 'shows' : lib.type === 'movie' ? 'movies' : 'playlists';
+  const head = lib.type === 'show'
+    ? '<div class="list-head"><span></span><span>Show</span><span>Sync mode</span></div>'
+    : `<div class="list-head"><span></span><span>${lib.type === 'movie' ? 'Movie' : 'Playlist'}</span><span></span></div>`;
+  let body = '';
+  let lastLetter = '';
+  const present = new Set();
+  for (const it of items) {
+    const L = letterOf(it.title);
+    present.add(L);
+    body += rowHtml(lib.type, it, L !== lastLetter ? L : null);
+    lastLetter = L;
+  }
+  if (!items.length) {
+    body = S.filter === 'queue'
+      ? '<div class="empty"><h3>Nothing from this library yet</h3><p>Switch to All and tick what you want on this device.</p></div>'
+      : '<div class="empty"><h3>Nothing to show</h3></div>';
+  }
+  const rail = lib.type !== 'playlist' && items.length > 12
+    ? `<nav class="rail" aria-label="Jump to letter">${['#', ...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'].map((L) => `<button data-act="jump" data-l="${L}" ${present.has(L) ? '' : 'disabled'}>${L}</button>`).join('')}</nav>`
+    : '';
+  wrap.innerHTML = `<div class="list ${cls}">${head}${body}</div>${rail}`;
+}
+
+function rowHtml(type, it, anchorLetter = null) {
+  const i = S.rows.push({ type, title: it.title, item: it }) - 1;
+  const on = isSelected(type, it.title);
+  const year = it.year ? ` <span>${esc(it.year)}</span>` : '';
+  let meta = '';
+  if (type === 'show') {
+    const parts = [];
+    if (it.unwatched != null) parts.push(it.unwatched > 0 ? `${it.unwatched} unwatched` : 'Watched');
+    if (it.seasons) parts.push(plural(it.seasons, 'season'));
+    meta = parts.join(' · ');
+  } else if (type === 'playlist') {
+    meta = plural(it.count, 'item');
+  }
+  let right = '';
+  if (type === 'show' && on) {
+    const cfg = S.sel.shows[it.title];
+    const label = cfgToLabel(cfg);
+    const seasons = cfg.mode === 'seasons'
+      ? `<input class="input seasons" data-i="${i}" value="${esc([].concat(cfg.season || []).join(', '))}" placeholder="e.g. 1, 3" aria-label="Seasons for ${esc(it.title)}">` : '';
+    right = `<span class="mode">
+      <select class="input mode-select" data-i="${i}" aria-label="Sync mode for ${esc(it.title)}">${modes().map((m) => `<option ${m.label === label ? 'selected' : ''}>${esc(m.label)}</option>`).join('')}</select>${seasons}
+      <button class="mode-btn" data-act="sheet" data-i="${i}">${esc(modeSummary(cfg))}</button></span>`;
+  } else if (!on) {
+    right = `<button class="btn sm ghost add-btn" data-act="add" data-i="${i}">+ Add to queue</button>`;
+  } else {
+    right = '<span class="muted add-btn" style="font-size:13px">In queue</span>';
+  }
+  return `<div class="row ${on ? 'on' : ''}" ${anchorLetter ? `data-letter="${anchorLetter}"` : ''}>
+    <label class="main"><input type="checkbox" class="check" data-i="${i}" ${on ? 'checked' : ''}><span class="title"><b>${esc(it.title)}${year}</b>${meta ? `<small>${esc(meta)}</small>` : ''}</span></label>
+    ${right}</div>`;
+}
+
+function toggleItem(i, on) {
+  const { type, title } = S.rows[i];
+  if (type === 'show') {
+    if (on) S.sel.shows[title] = S.sel.shows[title] || { mode: 'next_unwatched', count: 1 };
+    else delete S.sel.shows[title];
+  } else {
+    const set = type === 'movie' ? S.sel.movies : S.sel.playlists;
+    on ? set.add(title) : set.delete(title);
+  }
+  setDirty();
+  renderList();
+}
+
+// ── Queue ────────────────────────────────────────────────────────────────────
+function renderQueue() {
+  const el = $('#queue');
+  if (!el || !S.slot) return;
+  const info = slotInfo() || {};
+  const n = selCount();
+  const mt = $('#mt-count'); if (mt) mt.textContent = n;
+  S.qrows = [];
+  const group = (name, type, entries) => {
+    if (!entries.length) return '';
+    return `<div class="q-group"><span>${name}</span><span>${entries.length}</span></div>` + entries.map(([title, sub, subAct]) => {
+      const qi = S.qrows.push({ type, title }) - 1;
+      const subHtml = subAct
+        ? `<button class="sub" data-act="sheet-q" data-qi="${qi}">${esc(sub)}</button>`
+        : `<small>${esc(sub)}</small>`;
+      return `<div class="q-item"><span class="t"><span>${esc(title)}</span>${subHtml}</span>
+        <button class="icon-btn flat" data-act="remove" data-qi="${qi}" aria-label="Remove ${esc(title)} from queue">${icon('x')}</button></div>`;
+    }).join('');
+  };
+  const sortT = (a, b) => sortKey(a).localeCompare(sortKey(b));
+  const shows = Object.keys(S.sel.shows).sort(sortT).map((t) => [t, modeSummary(S.sel.shows[t]), true]);
+  const movieYear = (t) => {
+    for (const lib of Object.values(S.items)) {
+      if (lib.type !== 'movie') continue;
+      const m = lib.items.find((x) => x.title === t);
+      if (m) return m.year ? String(m.year) : 'Movie';
+    }
+    return 'Movie';
+  };
+  const movies = [...S.sel.movies].sort(sortT).map((t) => [t, movieYear(t)]);
+  const pls = [...S.sel.playlists].sort(sortT).map((t) => {
+    const p = S.items.playlists && S.items.playlists.items.find((x) => x.title === t);
+    return [t, p ? plural(p.count, 'item') : 'Playlist'];
+  });
+
+  const size = info.size_gb;
+  const budget = info.budget_gb;
+  let meter = '';
+  if (budget) {
+    const pct = Math.min(100, ((size || 0) / budget) * 100);
+    meter = `<div><div class="meter"><span class="${(size || 0) > budget ? 'over' : ''}" style="width:${pct}%"></span></div>
+      <div class="meter-label"><span><b>${fmtGB(size || 0)}</b> in sync folder</span><span>of ${fmtGB(budget)} budget</span></div></div>`;
+  } else {
+    meter = `<div class="meter-label" style="margin:0"><span>${size != null ? `<b>${fmtGB(size)}</b> in sync folder` : 'Not synced yet'}</span><button class="link-btn" data-act="settings" data-anchor="devices">Set a storage budget</button></div>`;
+  }
+  const incompat = info.last_sync && info.last_sync.incompatible;
+  const last = info.last_sync ? `Last synced ${ago(info.last_sync.finished)}` : 'Never synced from here';
+
+  el.innerHTML = `<div class="q-head">
+      <div class="q-title"><h2>${esc(S.slot)} queue</h2>${S.dirty ? '<span class="pill warn">Unsaved changes</span>' : ''}</div>
+      ${meter}
+    </div>
+    <div class="q-body">${n ? group('Shows', 'show', shows) + group('Movies', 'movie', movies) + group('Playlists', 'playlist', pls)
+      : '<div class="empty" style="padding:32px 8px"><h3>Queue is empty</h3><p>Tick shows, movies or playlists in the library to add them.</p></div>'}</div>
+    <div class="q-foot">
+      ${incompat ? `<div class="callout">${icon('bolt')}<span>${plural(incompat, 'file')} may not play on Android. <button data-act="optimize">Optimize them</button></span></div>` : ''}
+      <button class="btn primary big" data-act="sync" ${S.app.running_job ? 'disabled' : ''}>${icon('sync')}Save &amp; sync</button>
+      <div class="q-meta"><button class="link-btn" data-act="save" ${S.dirty ? '' : 'disabled'}>Save without syncing</button>${n ? `<button class="link-btn" data-act="clear">Clear queue</button>` : ''}</div>
+      <div class="q-meta" style="justify-content:center">${esc(last)}</div>
+    </div>`;
+}
+
+function renderMobileBar() {
+  const el = $('#mobile-bar');
+  if (!el) return;
+  const info = slotInfo() || {};
+  const incompat = info.last_sync && info.last_sync.incompatible;
+  el.innerHTML = `
+    ${incompat ? `<div class="callout">${icon('bolt')}<span>${plural(incompat, 'file')} may not play. <button data-act="optimize">Optimize</button></span></div>` : ''}
+    <div class="q-meta">${S.dirty ? '<span style="color:#F5C26B">● Unsaved changes</span>' : '<span>All changes saved</span>'}<span>${info.last_sync ? 'Last synced ' + esc(ago(info.last_sync.finished)) : ''}</span></div>
+    <button class="btn primary big" data-act="sync" ${S.app.running_job ? 'disabled' : ''}>Save &amp; sync</button>`;
+}
+
+function removeFromQueue(qi) {
+  const { type, title } = S.qrows[qi];
+  if (type === 'show') delete S.sel.shows[title];
+  else (type === 'movie' ? S.sel.movies : S.sel.playlists).delete(title);
+  setDirty();
+  renderList();
+}
+
+// ── Save / sync / optimize ───────────────────────────────────────────────────
+async function save(quiet = false) {
+  const bad = Object.entries(S.sel.shows).find(([, c]) => c.mode === 'seasons' && ![].concat(c.season || []).length);
+  if (bad) {
+    toast(`Pick at least one season for “${bad[0]}”, or choose another sync mode.`, true);
+    return false;
+  }
+  try {
+    const info = await api('PUT', `/api/slots/${encodeURIComponent(S.slot)}`, {
+      selections: { movies: [...S.sel.movies], shows: S.sel.shows, playlists: [...S.sel.playlists] },
+    });
+    const idx = S.app.slots.findIndex((s) => s.name === S.slot);
+    if (idx >= 0) S.app.slots[idx] = info;
+    S.dirty = false;
+    if (!quiet) toast(`Saved — ${plural(info.count, 'item')}`);
+    const d = $('#devices'); if (d) d.outerHTML = devicesHtml();
+    renderQueue();
+    renderMobileBar();
+    return true;
+  } catch (e) {
+    toast(e.message, true);
+    return false;
+  }
+}
+
+async function startJob(kind, slot = S.slot) {
+  if (slot === S.slot && S.dirty && !(await save(true))) return;
+  try {
+    const job = await api('POST', '/api/jobs', { kind, slot });
+    location.hash = `#/job/${job.id}`;
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+// ── Job view ─────────────────────────────────────────────────────────────────
+const STEP_DEFS = [
+  { t: 'Resolve selections', start: /./, end: /^Pruning/ },
+  { t: 'Prune watched', start: /^Pruning/, end: /^Linking video files/ },
+  { t: 'Link files', start: /^Linking video files/, end: /^Videos\s*:/ },
+  { t: 'Write manifest', start: /^Videos\s*:/, end: /^Manifest written/ },
+];
+
+function stepsHtml(lines, done, summary) {
+  const seen = (re) => lines.some((l) => re.test(l));
+  const details = summary ? [
+    summary.warnings.length ? plural(summary.warnings.length, 'warning') : 'OK',
+    `${summary.pruned} removed`,
+    `${summary.new} new${summary.subs_new ? `, ${summary.subs_new} subs` : ''}`,
+    summary.manifest_items != null ? plural(summary.manifest_items, 'item') : '',
+  ] : [];
+  return `<ol class="steps" aria-label="Sync steps">${STEP_DEFS.map((s, i) => {
+    const isDone = seen(s.end) || (done && seen(s.start));
+    const active = !isDone && seen(s.start) && !done;
+    return `<li class="${isDone ? 'done' : active ? 'active' : ''}"><span>${isDone ? '✓ ' : ''}${s.t}${details[i] ? ` <span class="muted">· ${esc(details[i])}</span>` : ''}</span></li>`;
+  }).join('')}</ol>`;
+}
+
+const prettyPath = (p) => p.split('/').pop().replace(/\.[^.]+$/, '');
+
+async function renderJob(id) {
+  let job;
+  try {
+    job = await api('GET', `/api/jobs/${encodeURIComponent(id)}`);
+  } catch (e) {
+    $('#app').innerHTML = `${subbarHtml('Run')}<div class="page"><div class="card empty"><h3>This run isn't available</h3><p>${esc(e.message)}. The server may have restarted.</p><a class="btn" href="#/">Back to queue</a></div></div>`;
+    return;
+  }
+  const lines = job.lines;
+  const draw = () => {
+    const html = jobHtml(job, lines);
+    const logEl = $('#job-log');
+    const wasAtBottom = logEl && logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 40;
+    const openState = $('#log-details') ? $('#log-details').open : !job.done;
+    $('#app').innerHTML = html;
+    const d = $('#log-details'); if (d) d.open = job.done ? (job.rc !== 0 || openState && !job.summary) : true;
+    const nl = $('#job-log'); if (nl && (wasAtBottom || !logEl)) nl.scrollTop = nl.scrollHeight;
+  };
+  draw();
+  if (job.done) return;
+  S.timers.poll = setInterval(async () => {
+    try {
+      const upd = await api('GET', `/api/jobs/${encodeURIComponent(id)}?since=${lines.length}`);
+      lines.push(...upd.lines);
+      Object.assign(job, upd, { lines });
+      draw();
+      if (upd.done) {
+        clearInterval(S.timers.poll);
+        S.app = await api('GET', '/api/state');
+      }
+    } catch (_) { /* transient; keep polling */ }
+  }, 700);
+}
+
+function subbarHtml(crumb) {
+  return `<header class="subbar"><a class="btn" href="#/">${icon('back')}Back to queue</a><span class="brand-name">PlexSyncer</span><span class="crumb">${esc(crumb)}</span></header>`;
+}
+
+function jobHtml(job, lines) {
+  const slot = esc(job.slot);
+  const running = !job.done;
+  const ok = job.done && job.rc === 0;
+  const isSync = job.kind === 'sync' || job.kind === 'optimize_sync';
+  const kindName = { sync: 'Sync', optimize_scan: 'Codec check', optimize: 'Optimize', optimize_sync: 'Optimize & sync' }[job.kind];
+  const s = job.summary;
+  let title, sub, iconHtml;
+  if (running) {
+    title = { sync: `Syncing ${slot}…`, optimize_scan: `Checking ${slot} for files that may not play…`, optimize: `Optimizing ${slot}…`, optimize_sync: `Optimizing & syncing ${slot}…` }[job.kind];
+    sub = `Running for ${Math.round(job.seconds)} s · ${plural(lines.length, 'line')} of output`;
+    iconHtml = '<span class="hero-icon run"><span class="spinner"></span></span>';
+  } else if (ok) {
+    title = isSync ? `${slot} is up to date` : job.kind === 'optimize_scan' ? 'Codec check finished' : 'Optimization finished';
+    sub = `Finished ${new Date((job.started + job.seconds) * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })} · took ${job.seconds} s`
+      + (s && s.manifest_items != null ? ` · ${plural(s.manifest_items, 'item')} in the sync folder` : '');
+    iconHtml = `<span class="hero-icon ok">${icon('check')}</span>`;
+  } else {
+    title = `${kindName} failed`;
+    sub = `Exited with code ${job.rc} — see the log below`;
+    iconHtml = `<span class="hero-icon bad">${icon('alert')}</span>`;
+  }
+
+  let actions = '';
+  if (running && job.kind.startsWith('optimize') && job.kind !== 'optimize_scan') {
+    actions = `<button class="btn" data-act="opt-cancel">${icon('stop')}Stop</button><a class="btn" href="#/">Back (keeps running)</a>`;
+  } else if (!running && job.kind === 'optimize_scan') {
+    const enabled = S.app.config.transcode_incompatible;
+    actions = `<a class="btn" href="#/">Cancel</a>
+      <button class="btn" data-act="job" data-kind="optimize" data-slot="${slot}" ${enabled && ok ? '' : 'disabled'}>Optimize only</button>
+      <button class="btn primary" data-act="job" data-kind="optimize_sync" data-slot="${slot}" ${enabled && ok ? '' : 'disabled'}>Optimize &amp; sync</button>`;
+  } else if (!running) {
+    actions = `${isSync ? `<button class="btn" data-act="job" data-kind="sync" data-slot="${slot}">Sync again</button>` : ''}<a class="btn primary" href="#/">Done</a>`;
+  }
+
+  let body = '';
+  if (isSync) body += stepsHtml(lines, job.done, s);
+  if (!running && job.kind === 'optimize_scan' && !S.app.config.transcode_incompatible) {
+    body += `<div class="banner warn" style="margin:0">${icon('alert')}<div class="grow"><b>Optimization is turned off</b><div class="sub">The check below shows what would be converted. Turn on optimization in Settings to run it.</div></div><a class="btn sm" href="#/settings" data-anchor="optimization">Open settings</a></div>`;
+  }
+  if (s && job.done) {
+    const gb = s.added_mb / 1024;
+    body += `<div class="stats">
+      <div class="stat"><span class="n accent">${s.new}</span><b>New videos</b><small>${gb ? fmtGB(gb) + ' linked' : 'Nothing new'}</small></div>
+      <div class="stat"><span class="n">${s.existing}</span><b>Already there</b><small>Unchanged</small></div>
+      <div class="stat"><span class="n">${s.pruned}</span><b>Removed</b><small>Watched or no longer queued</small></div>
+      <div class="stat"><span class="n ${s.errors ? 'bad' : ''}">${s.errors}</span><b>Errors</b><small>${s.errors ? 'See the log' : 'All links created'}</small></div></div>`;
+    if (s.incompatible) {
+      body += `<div class="banner warn" style="margin:0">${icon('bolt')}<div class="grow"><b>${plural(s.incompatible, 'file')} may not play on Android</b><div class="sub">Optimizing makes phone-friendly copies. Your originals stay untouched.</div></div><button class="btn warn" data-act="job" data-kind="optimize_scan" data-slot="${slot}">Optimize ${plural(s.incompatible, 'file')}</button></div>`;
+    }
+    const added = s.added.length
+      ? s.added.map((a) => `<div class="card-row"><span><span class="plus">+</span> ${esc(prettyPath(a.path))}</span><span class="muted">${fmtGB(a.mb / 1024)}</span></div>`).join('')
+      : '<div class="card-row"><span class="muted">Nothing new this time</span></div>';
+    const warn = s.warnings.length
+      ? s.warnings.map((w) => `<div class="card-row"><span>${esc(w)}</span></div>`).join('')
+      : '<div class="card-row"><span class="muted">No warnings</span></div>';
+    body += `<div class="two"><section class="card"><h2 class="card-h">Added · ${s.added.length}</h2>${added}</section>
+      <section class="card"><h2 class="card-h">Warnings · ${s.warnings.length}</h2>${warn}</section></div>`;
+  }
+  body += `<details class="log ${running ? 'log-live' : ''}" id="log-details"><summary>Full log <span class="muted">· ${plural(lines.length, 'line')}</span></summary><pre class="log-text" id="job-log">${esc(lines.join('\n'))}</pre></details>`;
+  if (ok && isSync) body += '<p class="muted" style="margin:0">Your device picks up these changes the next time Round Sync or Syncthing runs.</p>';
+
+  return `${subbarHtml(`/ ${job.slot} / ${kindName}`)}<div class="page">
+    <section class="hero"><div class="hero-l">${iconHtml}<div><h1>${title}</h1><p>${esc(sub)}</p></div></div><div class="actions">${actions}</div></section>
+    ${body}</div>`;
+}
+
+// ── Optimize status (started elsewhere / after refresh) ──────────────────────
+async function renderOptimizeStatus() {
+  const draw = async () => {
+    let r;
+    try { r = await api('GET', '/api/optimize/log'); } catch (e) { return; }
+    const st = r.status;
+    let hero, actions = '';
+    if (!st) {
+      hero = `<span class="hero-icon ok">${icon('check')}</span><div><h1>No optimization running</h1><p>Nothing to show right now.</p></div>`;
+      actions = '<a class="btn primary" href="#/">Back to queue</a>';
+    } else if (st.state === 'running') {
+      hero = `<span class="hero-icon run"><span class="spinner"></span></span><div><h1>Optimizing ${esc(st.slot)}…</h1><p>${esc(st.current_item || '')} · ${st.transcoded || 0} done, ${st.failed || 0} failed</p></div>`;
+      actions = st.cancel_requested
+        ? '<span class="pill warn">Stopping after the current file…</span>'
+        : `<button class="btn" data-act="opt-cancel">${icon('stop')}Stop</button>`;
+      actions += '<a class="btn" href="#/">Back (keeps running)</a>';
+    } else {
+      const label = st.state === 'interrupted' ? 'Optimization was interrupted' : st.cancelled ? 'Optimization canceled' : 'Optimization complete';
+      hero = `<span class="hero-icon ${st.state === 'interrupted' || st.final_failed ? 'bad' : 'ok'}">${icon(st.state === 'interrupted' ? 'alert' : 'check')}</span><div><h1>${label}</h1><p>${st.final_failed ? plural(st.final_failed, 'file') + ' failed — see log' : 'Finished files are kept.'}</p></div>`;
+      actions = '<button class="btn" data-act="dismiss-opt">Dismiss</button><a class="btn primary" href="#/">Back to queue</a>';
+    }
+    $('#app').innerHTML = `${subbarHtml('/ Optimize')}<div class="page"><section class="hero"><div class="hero-l">${hero}</div><div class="actions">${actions}</div></section>
+      <details class="log log-live" open><summary>Optimizer log</summary><pre class="log-text" id="job-log">${esc(r.log || 'No log yet.')}</pre></details></div>`;
+    const l = $('#job-log'); if (l) l.scrollTop = l.scrollHeight;
+    if (!st || st.state !== 'running') clearInterval(S.timers.poll);
+  };
+  await draw();
+  S.timers.poll = setInterval(draw, 3000);
+}
+
+// ── Settings ─────────────────────────────────────────────────────────────────
+async function renderSettings() {
+  document.title = 'Settings · PlexSyncer';
+  const a = S.app;
+  const c = a.config;
+  let libs = [];
+  try { libs = (await api('GET', '/api/libraries?all=1')).libraries; } catch (_) { /* not connected */ }
+  const userOpts = (val) => ['', ...a.home_users].map((u) => `<option value="${esc(u)}" ${u === (val || '') ? 'selected' : ''}>${u ? esc(u) : 'Main account'}</option>`).join('');
+  const devRows = a.slots.map((s) => `<div class="tbl-row">
+      <b>${esc(s.name)}</b>
+      <select class="input" data-slot-user="${esc(s.name)}" aria-label="Browse ${esc(s.name)} as">${userOpts(s.managed_user)}</select>
+      <span class="inline" style="align-items:center"><input class="input" type="number" min="0" step="1" data-slot-budget="${esc(s.name)}" value="${s.budget_gb ?? ''}" placeholder="—" aria-label="Storage budget for ${esc(s.name)} in GB" style="height:40px"><span class="muted">GB</span></span>
+      <span class="muted">${s.count ? plural(s.count, 'item') : 'Empty'}${s.size_gb != null ? ' · ' + fmtGB(s.size_gb) : ''}</span>
+      <button class="icon-btn flat" data-act="delete-device" data-slot="${esc(s.name)}" aria-label="Delete ${esc(s.name)}">${icon('trash')}</button></div>`).join('');
+  const libRows = libs.length
+    ? libs.map((l) => `<label class="switch-row"><span>${esc(l.title)} <small style="display:inline">· ${l.type === 'show' ? 'TV' : 'Movies'}</small></span><span class="toggle"><input type="checkbox" data-lib="${esc(l.title)}" ${l.hidden ? '' : 'checked'}><span></span></span></label>`).join('')
+    : '<p class="muted" style="margin:0">Connect to Plex to see your libraries.</p>';
+
+  $('#app').innerHTML = `<header class="subbar"><a class="btn" href="#/">${icon('back')}Back</a><h1 style="font-size:22px">Settings</h1><span class="saved-flag" id="saved-flag">Changes save automatically</span></header>
+  <div class="settings">
+    <nav aria-label="Settings sections"><a href="#/settings" data-anchor="connection">Plex connection</a><a href="#/settings" data-anchor="devices">Devices</a><a href="#/settings" data-anchor="sync">Sync &amp; subtitles</a><a href="#/settings" data-anchor="optimization">Optimization</a><a href="#/settings" data-anchor="libraries">Libraries</a></nav>
+    <main>
+      <section class="section" id="connection">
+        <div class="section-h"><h2>Plex connection</h2>${a.connected ? `<span class="pill ok"><span class="dot"></span> Connected to ${esc(a.server_name)}</span>` : `<span class="pill warn">Not connected${a.error ? ' — ' + esc(a.error) : ''}</span>`}</div>
+        <div class="grid2">
+          <label class="field"><span>Server address</span><input class="input" data-setting="host" value="${esc(c.host)}" autocomplete="off"></label>
+          <div class="field"><label for="token">Plex token</label><span class="inline"><input class="input" id="token" type="password" placeholder="${c.has_token ? '•••••••••••• (saved)' : 'Paste your token'}" autocomplete="off"><button class="btn" data-act="save-token">${c.has_token ? 'Replace' : 'Save'}</button></span></div>
+        </div>
+        <label class="field" style="max-width:360px"><span>Browse as (default for all devices)</span><select class="input" data-setting="managed_user">${userOpts(c.managed_user)}</select></label>
+        <p class="hint" style="margin:0">Find your token in Plex Web → Settings → Troubleshooting → Show secret token. <button class="link-btn" style="color:var(--accent);font-size:12px" data-act="test-conn">Test connection</button> <span id="test-result"></span></p>
+      </section>
+
+      <section class="section" id="devices">
+        <div class="section-h"><h2>Devices</h2><button class="btn sm" data-act="add-device">+ Add device</button></div>
+        ${a.slots.length ? `<div class="tbl"><div class="tbl-inner"><div class="tbl-row head"><span>Device</span><span>Browse as</span><span>Budget</span><span>In folder</span><span></span></div>${devRows}</div></div>
+        <p class="hint" style="margin:0">The budget only drives the storage bar in the queue. Nothing is blocked if you go over it.</p>` : '<p class="muted" style="margin:0">No devices yet.</p>'}
+      </section>
+
+      <section class="section" id="sync">
+        <h2>Sync &amp; subtitles</h2>
+        <label class="field"><span>Sync folder</span><input class="input" data-setting="sync_root" value="${esc(c.sync_root)}" placeholder="/media/drive/PlexSyncer" autocomplete="off"><span class="hint" id="folder-hint"></span></label>
+        <div class="field"><span>Subtitle languages</span>
+          <div class="chips" style="align-items:center">${(c.subtitle_languages || []).map((l) => `<span class="tag">${esc(l)}<button data-act="rm-lang" data-lang="${esc(l)}" aria-label="Remove ${esc(l)}">×</button></span>`).join('')}
+          <input class="input lang-add" id="lang-add" placeholder="+ Add (e.g. es)" aria-label="Add subtitle language"></div>
+          <span class="hint">Two-letter language codes, or “all”.</span></div>
+        <label class="switch-row"><span>Forced subtitles only<small>Only copy subtitles for foreign-language parts</small></span><span class="toggle"><input type="checkbox" data-setting="subtitle_forced_only" ${c.subtitle_forced_only ? 'checked' : ''}><span></span></span></label>
+      </section>
+
+      <section class="section" id="optimization">
+        <h2>Optimization</h2>
+        <label class="switch-row"><span>Make phone-friendly copies<small>Converts files with codecs Android can't play (uses plex_optimize.py and VAAPI).</small></span><span class="toggle"><input type="checkbox" data-setting="transcode_incompatible" ${c.transcode_incompatible ? 'checked' : ''}><span></span></span></label>
+        <div class="grid2">
+          <label class="field"><span>VAAPI device</span><input class="input" data-setting="transcode_device" value="${esc(c.transcode_device)}"></label>
+          <label class="field"><span>Audio bitrate</span><input class="input" data-setting="transcode_audio_bitrate" value="${esc(c.transcode_audio_bitrate)}"></label>
+          <label class="field"><span>Quality (0–51, lower is better)</span><input class="input" type="number" min="0" max="51" data-setting="transcode_quality" value="${esc(c.transcode_quality)}"></label>
+        </div>
+      </section>
+
+      <section class="section" id="libraries">
+        <h2>Libraries</h2>
+        <p class="hint" style="margin:0">Hidden libraries don't appear in the browser or search. Syncing isn't affected.</p>
+        ${libRows}
+      </section>
+      <p class="muted" style="font-size:12px;margin:0">PlexSyncer ${esc(a.version)}</p>
+    </main>
+  </div>`;
+  checkFolder(c.sync_root);
+}
+
+async function saveSetting(patch, msg = 'Saved') {
+  try {
+    const cfg = await api('PUT', '/api/settings', patch);
+    S.app.config = cfg;
+    S.libs = []; S.items = {};
+    const f = $('#saved-flag');
+    if (f) { f.textContent = `✓ ${msg}`; f.classList.add('on'); clearTimeout(S.timers.flag); S.timers.flag = setTimeout(() => { f.textContent = 'Changes save automatically'; f.classList.remove('on'); }, 2000); }
+    return cfg;
+  } catch (e) {
+    toast(e.message, true);
+    return null;
+  }
+}
+
+async function checkFolder(path) {
+  const el = $('#folder-hint');
+  if (!el) return;
+  try {
+    const r = await api('GET', `/api/settings/check-folder?path=${encodeURIComponent(path || '')}`);
+    el.textContent = (r.ok ? '✓ ' : '') + r.message;
+    el.className = 'hint ' + (r.ok ? 'ok' : 'bad');
+  } catch (_) { el.textContent = ''; }
+}
+
+// ── Dialogs & sheet ──────────────────────────────────────────────────────────
+function dialog({ title, body, confirm = 'OK', danger = false, input = null }) {
+  return new Promise((resolve) => {
+    const root = $('#sheet-root');
+    root.innerHTML = `<div class="scrim center" id="scrim"><form class="dialog" role="dialog" aria-modal="true" aria-labelledby="dlg-t">
+      <h2 id="dlg-t">${esc(title)}</h2>${body ? `<p class="muted" style="margin:0">${body}</p>` : ''}
+      ${input ? `<label class="field"><span>${esc(input.label)}</span><input class="input" id="dlg-in" placeholder="${esc(input.placeholder || '')}" autocomplete="off"></label><span class="hint bad" id="dlg-err"></span>` : ''}
+      <div class="actions" style="justify-content:flex-end"><button type="button" class="btn ghost" id="dlg-cancel">Cancel</button><button class="btn ${danger ? 'danger' : 'primary'}" style="${danger ? 'border-color:rgba(242,123,107,.5)' : ''}">${esc(confirm)}</button></div></form></div>`;
+    const done = (v) => { root.innerHTML = ''; S.dialogDone = null; resolve(v); };
+    S.dialogDone = done;
+    const inp = $('#dlg-in');
+    (inp || root.querySelector('button.btn:last-child')).focus();
+    $('#dlg-cancel').onclick = () => done(null);
+    $('#scrim').onclick = (e) => { if (e.target.id === 'scrim') done(null); };
+    root.querySelector('form').onsubmit = async (e) => {
+      e.preventDefault();
+      if (input && input.validate) {
+        const err = await input.validate(inp.value.trim());
+        if (err) { $('#dlg-err').textContent = err; return; }
+      }
+      done(input ? inp.value.trim() : true);
+    };
+  });
+}
+
+function closeSheet() { const r = $('#sheet-root'); if (r) r.innerHTML = ''; }
+
+const NEXT_COUNTS = [1, 3, 5, 10, 15, 20];
+const LATEST_COUNTS = [1, 3, 5];
+
+function openModeSheet(title, item) {
+  const current = S.sel.shows[title] || { mode: 'next_unwatched', count: 1 };
+  const st = { mode: current.mode, count: current.count || 1, season: [].concat(current.season || []) };
+  const draw = () => {
+    const counts = st.mode === 'latest' ? LATEST_COUNTS : NEXT_COUNTS;
+    if ((st.mode === 'latest' || st.mode === 'next_unwatched') && !counts.includes(st.count)) st.count = counts[0];
+    const card = (mode, t, d) => `<button type="button" class="mode-card" role="radio" aria-checked="${st.mode === mode}" data-mode="${mode}"><b>${t}</b><small>${d}</small></button>`;
+    const meta = item ? [item.year, item.unwatched != null ? `${item.unwatched} unwatched` : '', item.seasons ? plural(item.seasons, 'season') : ''].filter(Boolean).join(' · ') : '';
+    let extra = '';
+    if (st.mode === 'latest' || st.mode === 'next_unwatched') {
+      extra = `<div class="switch-row"><span>How many episodes</span><span class="stepper"><button type="button" data-step="-1" aria-label="Fewer">−</button><output>${st.count}</output><button type="button" data-step="1" aria-label="More">+</button></span></div>`;
+    } else if (st.mode === 'seasons') {
+      extra = `<label class="field"><span>Seasons (comma separated)</span><input class="input" id="sheet-seasons" inputmode="numeric" value="${esc(st.season.join(', '))}" placeholder="e.g. 1, 3"></label>`;
+    }
+    $('#sheet-root').innerHTML = `<div class="scrim" id="scrim"><section class="sheet" role="dialog" aria-modal="true" aria-label="Sync mode for ${esc(title)}">
+      <span class="grab"></span>
+      <div><h2>${esc(title)}</h2>${meta ? `<p>${esc(meta)}</p>` : ''}</div>
+      <div class="field"><span>What to keep on ${esc(S.slot)}</span><div class="modes" role="radiogroup">
+        ${card('next_unwatched', 'Next unwatched', 'Rotates as you watch')}${card('latest', 'Latest', 'Newest episodes')}
+        ${card('seasons', 'Seasons', 'Pick seasons')}${card('all', 'Everything', 'Every episode')}</div></div>
+      ${extra}
+      <div class="grid2" style="grid-template-columns:1fr 1fr"><button type="button" class="btn big danger" style="border:1px solid var(--line-2)" data-sheet="remove">Remove</button><button type="button" class="btn big primary" data-sheet="done">Done</button></div>
+    </section></div>`;
+  };
+  draw();
+  const root = $('#sheet-root');
+  root.onclick = (e) => {
+    if (e.target.id === 'scrim') { closeSheet(); return; }
+    const m = e.target.closest('[data-mode]');
+    if (m) { const si = $('#sheet-seasons'); if (si) st.season = parseSeasons(si.value); st.mode = m.dataset.mode; draw(); return; }
+    const step = e.target.closest('[data-step]');
+    if (step) {
+      const counts = st.mode === 'latest' ? LATEST_COUNTS : NEXT_COUNTS;
+      const i = Math.max(0, Math.min(counts.length - 1, counts.indexOf(st.count) + Number(step.dataset.step)));
+      st.count = counts[i]; draw(); return;
+    }
+    const act = e.target.closest('[data-sheet]');
+    if (!act) return;
+    if (act.dataset.sheet === 'remove') delete S.sel.shows[title];
+    else {
+      const si = $('#sheet-seasons'); if (si) st.season = parseSeasons(si.value);
+      if (st.mode === 'all') S.sel.shows[title] = { mode: 'all' };
+      else if (st.mode === 'seasons') S.sel.shows[title] = st.season.length ? { mode: 'seasons', season: st.season } : { mode: 'seasons' };
+      else S.sel.shows[title] = { mode: st.mode, count: st.count };
+    }
+    closeSheet();
+    root.onclick = null;
+    setDirty();
+    renderList();
+  };
+}
+
+// ── Events ───────────────────────────────────────────────────────────────────
+async function addDevice() {
+  const name = await dialog({
+    title: 'Add a device', confirm: 'Add device',
+    body: 'Each device gets its own folder inside the sync folder.',
+    input: { label: 'Device name', placeholder: 'e.g. Pixel8', validate: (v) => (!/^[\w-]+$/.test(v) ? 'Use letters, numbers, hyphens and underscores only.' : null) },
+  });
+  if (!name) return;
+  try {
+    await api('POST', '/api/slots', { name });
+    S.app = await api('GET', '/api/state');
+    toast(`Added ${name}`);
+    if (location.hash.startsWith('#/settings')) renderSettings();
+    else { if (S.dirty) await save(true); await loadSlot(name); }
+  } catch (e) { toast(e.message, true); }
+}
+
+document.addEventListener('click', async (e) => {
+  const anchor = e.target.closest('[data-anchor]');
+  if (anchor && location.hash.startsWith('#/settings') && anchor.tagName === 'A') {
+    e.preventDefault();
+    const t = document.getElementById(anchor.dataset.anchor);
+    if (t) t.scrollIntoView({ behavior: 'smooth' });
+    return;
+  }
+  const el = e.target.closest('[data-act]');
+  if (!el) return;
+  const act = el.dataset.act;
+  const i = el.dataset.i !== undefined ? Number(el.dataset.i) : null;
+  switch (act) {
+    case 'slot': switchSlot(el.dataset.slot); break;
+    case 'add-device': addDevice(); break;
+    case 'settings':
+      location.hash = '#/settings';
+      if (el.dataset.anchor) setTimeout(() => { const t = document.getElementById(el.dataset.anchor); if (t) t.scrollIntoView(); }, 150);
+      break;
+    case 'reconnect':
+      S.app = await api('GET', '/api/state?reconnect=1');
+      S.libs = []; S.items = {};
+      renderMain();
+      if (!S.app.connected) toast('Still can\'t reach Plex', true);
+      break;
+    case 'lib': {
+      S.activeLib = el.dataset.key; S.search = '';
+      const si = $('#search'); if (si) si.value = '';
+      renderList(); break;
+    }
+    case 'filter': S.filter = el.dataset.f; renderList(); break;
+    case 'mtab': S.mtab = el.dataset.tab; renderMain(); break;
+    case 'add': toggleItem(i, true); break;
+    case 'jump': {
+      const row = document.querySelector(`.row[data-letter="${el.dataset.l}"]`);
+      if (row) row.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      break;
+    }
+    case 'sheet': openModeSheet(S.rows[i].title, S.rows[i].item); break;
+    case 'sheet-q': {
+      const { title } = S.qrows[Number(el.dataset.qi)];
+      const r = S.rows.find((x) => x.type === 'show' && x.title === title);
+      openModeSheet(title, r && r.item);
+      break;
+    }
+    case 'remove': removeFromQueue(Number(el.dataset.qi)); break;
+    case 'clear':
+      if (await dialog({ title: `Clear ${S.slot}'s queue?`, body: 'Everything is removed from the queue. Nothing changes on disk until you save.', confirm: 'Clear queue', danger: true })) {
+        S.sel = { movies: new Set(), shows: {}, playlists: new Set() };
+        setDirty(); renderList();
+      }
+      break;
+    case 'save': save(); break;
+    case 'sync': startJob('sync'); break;
+    case 'optimize': startJob('optimize_scan'); break;
+    case 'job': startJob(el.dataset.kind, el.dataset.slot); break;
+    case 'opt-cancel':
+      try { await api('POST', '/api/optimize/cancel'); toast('Stopping after the current file…'); } catch (err) { toast(err.message, true); }
+      break;
+    case 'dismiss-opt':
+      await api('POST', '/api/optimize/dismiss');
+      S.app = await api('GET', '/api/state');
+      if (location.hash.startsWith('#/optimize')) location.hash = '#/'; else { const b = $('#banners'); if (b) b.innerHTML = bannersHtml(); }
+      break;
+    case 'save-token': {
+      const t = $('#token').value.trim();
+      if (!t) { toast('Paste a token first', true); break; }
+      if (await saveSetting({ token: t }, 'Token saved')) { S.app = await api('GET', '/api/state'); renderSettings(); }
+      break;
+    }
+    case 'test-conn': {
+      const out = $('#test-result');
+      out.textContent = 'Testing…';
+      const r = await api('POST', '/api/settings/test', { host: $('[data-setting="host"]').value, token: $('#token').value.trim() });
+      out.innerHTML = r.ok ? `<span style="color:var(--ok-text)">✓ Connected to ${esc(r.server_name)}</span>` : `<span style="color:var(--danger-text)">✗ ${esc(r.error)}</span>`;
+      break;
+    }
+    case 'rm-lang': {
+      const langs = S.app.config.subtitle_languages.filter((l) => l !== el.dataset.lang);
+      if (await saveSetting({ subtitle_languages: langs })) renderSettings();
+      break;
+    }
+    case 'delete-device': {
+      const name = el.dataset.slot;
+      if (!(await dialog({ title: `Delete ${name}?`, body: 'This removes the device and its queue. Files already in its sync folder are left alone.', confirm: 'Delete device', danger: true }))) break;
+      try {
+        await api('DELETE', `/api/slots/${encodeURIComponent(name)}`);
+        S.app = await api('GET', '/api/state');
+        if (S.slot === name) { S.slot = null; const first = S.app.slots[0]; if (first) await loadSlot(first.name, false); }
+        toast(`Deleted ${name}`);
+        renderSettings();
+      } catch (err) { toast(err.message, true); }
+      break;
+    }
+    default: break;
+  }
+});
+
+document.addEventListener('change', async (e) => {
+  const t = e.target;
+  if (t.matches('.check')) toggleItem(Number(t.dataset.i), t.checked);
+  else if (t.id === 'device-select') switchSlot(t.value);
+  else if (t.matches('.mode-select')) {
+    const { title } = S.rows[Number(t.dataset.i)];
+    const m = modes().find((x) => x.label === t.value);
+    const prev = S.sel.shows[title] || {};
+    S.sel.shows[title] = m.cfg.mode === 'seasons' ? { mode: 'seasons', season: [].concat(prev.season || []) } : { ...m.cfg };
+    setDirty();
+    renderList();
+    if (m.cfg.mode === 'seasons') setTimeout(() => { const inp = document.querySelector(`.seasons[data-i="${t.dataset.i}"]`); if (inp) inp.focus(); }, 0);
+  } else if (t.matches('.seasons')) {
+    const { title } = S.rows[Number(t.dataset.i)];
+    const s = parseSeasons(t.value);
+    S.sel.shows[title] = s.length ? { mode: 'seasons', season: s } : { mode: 'seasons' };
+    t.value = s.join(', ');
+    setDirty();
+  } else if (t.dataset.setting) {
+    const key = t.dataset.setting;
+    const val = t.type === 'checkbox' ? t.checked : t.value;
+    await saveSetting({ [key]: val });
+    if (key === 'sync_root') checkFolder(val);
+    if (key === 'host' || key === 'managed_user') { S.app = await api('GET', '/api/state'); renderSettings(); }
+  } else if (t.dataset.lib !== undefined) {
+    const hidden = [...document.querySelectorAll('[data-lib]')].filter((x) => !x.checked).map((x) => x.dataset.lib);
+    await saveSetting({ hidden_libraries: hidden });
+  } else if (t.dataset.slotUser !== undefined || t.dataset.slotBudget !== undefined) {
+    const name = t.dataset.slotUser ?? t.dataset.slotBudget;
+    const patch = t.dataset.slotUser !== undefined ? { managed_user: t.value } : { budget_gb: t.value === '' ? null : Number(t.value) };
+    try {
+      await api('PATCH', `/api/slots/${encodeURIComponent(name)}`, patch);
+      S.app = await api('GET', '/api/state');
+      if (name === S.slot) { S.libs = []; S.items = {}; }
+      const f = $('#saved-flag'); if (f) { f.textContent = '✓ Saved'; f.classList.add('on'); }
+    } catch (err) { toast(err.message, true); }
+  } else if (t.id === 'lang-add') {
+    const v = t.value.trim().toLowerCase();
+    if (v && !S.app.config.subtitle_languages.includes(v)) {
+      if (await saveSetting({ subtitle_languages: [...S.app.config.subtitle_languages, v] })) renderSettings();
+    }
+  }
+});
+
+document.addEventListener('input', (e) => {
+  if (e.target.id !== 'search') return;
+  S.search = e.target.value;
+  clearTimeout(S.timers.search);
+  S.timers.search = setTimeout(renderList, 150);
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === '/' && !e.target.closest('input, select, textarea')) {
+    const s = $('#search');
+    if (s) { e.preventDefault(); s.focus(); }
+  } else if (e.key === 'Escape') {
+    if (S.dialogDone) S.dialogDone(null); else closeSheet();
+  }
+});
+
+boot();

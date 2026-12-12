@@ -21,7 +21,7 @@ PlexSyncer was built to restore that specific functionality: automated, schedule
 5. [Manifest Format](#5-manifest-format)
 6. [Configuration Slots](#6-configuration-slots)
 7. [Python Worker — plex_hardlink_sync.py](#7-python-worker)
-8. [Management UI — sync_ui.py](#8-management-ui)
+8. [Management UI — plexsyncer_web.py](#8-management-ui)
 9. [Plezy Fork — Android Changes](#9-plezy-fork)
 10. [Subtitle Handling](#10-subtitle-handling)
 11. [Watch State & Pruning Lifecycle](#11-watch-state--pruning-lifecycle)
@@ -111,7 +111,8 @@ only operates on the `PlexSyncer` folder — it never affects native downloads.
 | Component | Language | Purpose |
 |---|---|---|
 | `plex_hardlink_sync.py` | Python | Core sync worker: hard links, manifest, pruning |
-| `sync_ui.py` | Python / Streamlit | Web UI for slot configuration and sync triggering |
+| `plexsyncer_web.py` + `web/` | Python / Flask + HTML/JS | Web UI for slot configuration and sync triggering |
+| `sync_ui.py` | Python / Streamlit | Legacy UI (still works; superseded by the web UI) |
 | `plex_webhook.py` | Python / Flask | Optional webhook receiver: triggers sync on Plex events |
 | Plezy fork | Dart / Flutter | Android app: manifest import, scan button, artwork fetch |
 | rclone /  Sync | — | File transport to phone (one-way, user-configured) |
@@ -130,7 +131,7 @@ This allows independent configurations for e.g. a tablet (kids content) and a ph
 
 | Repo | Contents |
 |---|---|
-| `PlexSyncer` (this repo) | Python worker, Streamlit UI, configs, install scripts |
+| `PlexSyncer` (this repo) | Python worker, web UI, configs, install scripts |
 | [`crakerjac/plezy`](https://github.com/crakerjac/plezy) | Forked Plezy Android app with PlexSyncer integration |
 
 ---
@@ -369,9 +370,13 @@ Bitrate is the primary sort key; file size is the tiebreaker.
 
 ## 8. Management UI
 
-**File:** `sync_ui.py`
-**Framework:** Streamlit ≥ 1.34.0
+**Files:** `plexsyncer_web.py` (Flask API) + `web/` (HTML/CSS/JS frontend, no build step)
 **Access:** `http://{server-ip}:8501`
+
+The web UI replaced the Streamlit UI in v2.0. It reads and writes the same files
+(`configs/plex.json`, `configs/{slot}.json`) and runs the same worker and optimizer, so
+cron, the webhook and existing slots keep working unchanged. The old Streamlit UI
+(`sync_ui.py`) is still in the repo for now and can be run side by side.
 
 ### Quick Start (manual)
 
@@ -380,7 +385,8 @@ cd /path/to/PlexSyncer
 python3 -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
-streamlit run sync_ui.py
+python3 plexsyncer_web.py            # serves on 0.0.0.0:8501
+python3 plexsyncer_web.py --port 8600 --host 127.0.0.1
 ```
 
 ### Install as System Service
@@ -390,7 +396,8 @@ bash install_service.sh
 ```
 
 This creates the venv, installs dependencies, and registers a systemd service
-(`plexsyncer.service`) that starts automatically on boot.
+(`plexsyncer.service`) that runs `plexsyncer_web.py` on port 8501 and starts on boot.
+Re-running the installer on an existing Streamlit install switches the service over.
 
 ```bash
 bash uninstall_service.sh   # remove service (configs and files untouched)
@@ -405,42 +412,37 @@ sudo journalctl -u plexsyncer -f
 
 ### Layout
 
-The UI uses a two-column cart + search layout:
+- **Header:** devices (slots) as chips showing item count and folder size. The last
+  device you used opens automatically. On a phone this becomes a dropdown.
+- **Library browser (left):** search across every visible library, one tab per library plus
+  Playlists, filters (All / In queue / Has unwatched) and an A–Z jump rail. Tick an item to
+  queue it; shows get an inline sync-mode picker.
+- **Queue (right):** everything queued for the device, grouped by type, with remove
+  buttons, a storage bar (against an optional per-device budget), an unsaved-changes badge,
+  a warning when the last sync found files that may not play on Android, and
+  **Save & sync**.
+- **Sync results:** step progress while running, then new / existing / removed / error counts,
+  the files added, warnings, and the full log.
+- **Settings:** one page with Plex connection, devices (browse-as user, storage budget,
+  delete), sync folder and subtitles, optimization and library visibility. Changes save
+  automatically.
+- **Phone:** Queue and Browse tabs, a fixed Save & sync bar, and a bottom sheet for
+  choosing a show's sync mode.
 
-- **Left — Sync Queue:** Everything queued for the active slot. Shows item count, current
-  on-disk size of the slot directory, inline sync mode for each show, per-item ✕ remove
-  buttons, and a Clear All button.
-- **Right — Browser:** One tab per Plex library plus a Playlists tab. All items load at
-  once with a live filter box — no pagination. Check/uncheck items to add or remove them
-  from the queue.
+### Notes
 
-Slot tabs run across the top of the page. The UI connects to Plex automatically on load
-using the stored token — no manual Connect step required.
-
-### Features
-
-| Feature | Status |
+| Item | Detail |
 |---|---|
-| Slot tabs across top (segmented control) | ✅ Done |
-| Auto-connect to Plex on page load | ✅ Done |
-| Plex connection + managed user | ✅ Done |
-| Library browser — one tab per library | ✅ Done |
-| Hide libraries from browser (UI-only, worker unaffected) | ✅ Done |
-| TV show sync mode selector (next N, latest N, all) | ✅ Done |
-| Unwatched episode count badge | ✅ Done |
-| All items loaded at once — no pagination | ✅ Done |
-| Cart panel (left column) with live queue | ✅ Done |
-| Per-item ✕ remove + Clear All | ✅ Done |
-| Item count + on-disk size display | ✅ Done |
-| Unsaved changes indicator | ✅ Done |
-| Save config + Save & Sync | ✅ Done |
-| Live sync output log | ✅ Done |
-| Settings dialog (connection, sync, libraries, slots) | ✅ Done |
+| Storage budget | Optional `storage_budget_gb` in a slot config. UI-only: drives the storage bar, never blocks a sync. The worker ignores it. |
+| Last-sync summary | Stored in `configs/_state/{slot}.json` (git-ignored). Used for "last synced" and the optimize warning. |
+| Locking | Sync and optimize runs are wrapped in `flock -n /tmp/plexsyncer.lock`, the same lock cron and the webhook use, so runs never overlap. |
+| Background runs | Runs continue if you close the tab. Reopen the page to see progress. |
+| API | JSON endpoints under `/api/` (state, libraries, slots, settings, jobs, optimize). |
+| Tests | `python3 -m pytest tests/` runs the API tests against a fake Plex server. |
 
 ### Requirements
 
-Streamlit ≥ 1.34.0 is required for `@st.dialog`.
-See `requirements.txt`.
+Flask ≥ 3.0, waitress ≥ 3.0 and plexapi ≥ 4.15. See `requirements.txt`.
 
 ---
 
@@ -567,7 +569,8 @@ locations) are never touched, regardless of what's in the manifest.
 
 - Python 3.10+
 - `pip install -r requirements.txt` (or run `bash install_service.sh`)
-- Streamlit ≥ 1.34.0
+- Flask ≥ 3.0 + waitress ≥ 3.0 (web UI)
+- Streamlit ≥ 1.34.0 (only for the legacy `sync_ui.py`)
 - `sync_root` must be on the **same filesystem partition** as the Plex media library
   (required for hard links — cross-device links fail with `errno 18`)
 

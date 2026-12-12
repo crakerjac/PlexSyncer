@@ -48,7 +48,6 @@ fi
 
 VENV_PYTHON="$VENV_DIR/bin/python"
 VENV_PIP="$VENV_DIR/bin/pip"
-VENV_STREAMLIT="$VENV_DIR/bin/streamlit"
 
 # ── 3. Install dependencies ────────────────────────────────────────────────────
 echo "⚙️  Installing / upgrading dependencies..."
@@ -63,25 +62,24 @@ else
 fi
 echo "✓ Dependencies installed"
 
-# Verify streamlit is available
-if [ ! -f "$VENV_STREAMLIT" ]; then
-    echo "❌ Streamlit executable not found after install. Something went wrong."
+# Verify the web UI's dependencies import cleanly
+if ! "$VENV_PYTHON" -c "import flask, waitress, plexapi" 2>/dev/null; then
+    echo "❌ Flask / waitress / plexapi not importable after install. Something went wrong."
     exit 1
 fi
-STREAMLIT_VERSION=$("$VENV_STREAMLIT" --version 2>&1)
-echo "✓ $STREAMLIT_VERSION"
+echo "✓ Web UI dependencies OK"
 
 # ── 4. Create UI systemd service file ─────────────────────────────────────────
 echo "⚙️  Generating UI service file..."
 cat > "/tmp/$UI_SERVICE_NAME" << UNIT
 [Unit]
-Description=PlexSyncer Streamlit UI
+Description=PlexSyncer Web UI
 After=network.target
 
 [Service]
 User=$APP_USER
 WorkingDirectory=$APP_DIR
-ExecStart=$VENV_STREAMLIT run sync_ui.py --server.headless true --server.port 8501
+ExecStart=$VENV_PYTHON $APP_DIR/plexsyncer_web.py --port 8501
 Restart=on-failure
 RestartSec=5
 Environment="PATH=$VENV_DIR/bin:/usr/local/bin:/usr/bin:/bin"
@@ -99,7 +97,7 @@ sudo chmod 644 "$UI_SERVICE_PATH"
 echo "🚀 Enabling and starting PlexSyncer UI..."
 sudo systemctl daemon-reload
 sudo systemctl enable "$UI_SERVICE_NAME"
-sudo systemctl start "$UI_SERVICE_NAME"
+sudo systemctl restart "$UI_SERVICE_NAME"
 
 echo ""
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"

@@ -6,6 +6,7 @@ __pycache__/
 # Ignore user configs
 backup/*
 config/*
+configs/_state/
 
 # C extensions
 *.so

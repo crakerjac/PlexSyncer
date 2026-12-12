@@ -17,7 +17,7 @@ Setup:
   2. In Plex: Settings → Webhooks → Add Webhook
        http://localhost:5001/plexhook
 
-Runs on port 5001 by default (Streamlit UI is on 8501).
+Runs on port 5001 by default (the web UI is on 8501).
 Includes a 5-minute rate limit.
 """
 
