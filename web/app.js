@@ -585,18 +585,19 @@ function renderQueue() {
   const incompat = info.last_sync && info.last_sync.incompatible;
   const last = info.last_sync ? `Last synced ${ago(info.last_sync.finished)}` : 'Never synced from here';
 
+  // Order (desktop): title, storage, actions, then the full list. The list has no scroll
+  // area of its own; it grows with the page, so redraws can't reset its scroll position.
   el.innerHTML = `<div class="q-head">
       <div class="q-title"><h2>${esc(S.slot)} queue</h2>${S.dirty ? '<span class="pill warn">Unsaved changes</span>' : ''}</div>
       ${meter}
     </div>
-    <div class="q-body">${n ? group('Shows', 'show', shows) + group('Movies', 'movie', movies) + group('Playlists', 'playlist', pls)
-      : '<div class="empty" style="padding:32px 8px"><h3>Queue is empty</h3><p>Tick shows, movies or playlists in the library to add them.</p></div>'}</div>
     <div class="q-foot">
-      ${incompat ? `<div class="callout">${icon('bolt')}<span>${plural(incompat, 'file')} may not play on Android. <button data-act="optimize">Optimize them</button></span></div>` : ''}
       <button class="btn primary big" data-act="sync" ${S.app.running_job ? 'disabled' : ''}>${icon('sync')}Save &amp; sync</button>
-      <div class="q-meta"><button class="link-btn" data-act="save" ${S.dirty ? '' : 'disabled'}>Save without syncing</button>${n ? `<button class="link-btn" data-act="clear">Clear queue</button>` : ''}</div>
-      <div class="q-meta" style="justify-content:center">${esc(last)}</div>
-    </div>`;
+      <div class="q-meta"><button class="link-btn" data-act="save" ${S.dirty ? '' : 'disabled'}>Save without syncing</button>${n ? `<button class="link-btn" data-act="clear">Clear queue</button>` : ''}<span>${esc(last)}</span></div>
+      ${incompat ? `<div class="callout">${icon('bolt')}<span>${plural(incompat, 'file')} may not play on Android. <button data-act="optimize">Optimize them</button></span></div>` : ''}
+    </div>
+    <div class="q-body">${n ? group('Shows', 'show', shows) + group('Movies', 'movie', movies) + group('Playlists', 'playlist', pls)
+      : '<div class="empty" style="padding:32px 8px"><h3>Queue is empty</h3><p>Tick shows, movies or playlists in the library to add them.</p></div>'}</div>`;
 }
 
 function renderMobileBar() {

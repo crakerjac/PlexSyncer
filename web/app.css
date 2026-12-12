@@ -107,7 +107,7 @@ select.input { appearance: none; padding-right: 32px; background: var(--bg) url(
 /* ── Main layout ───────────────────────────────────────────────────────── */
 .layout { display: flex; flex-wrap: wrap; gap: 24px; padding: 24px 32px 48px; align-items: flex-start; }
 .browser { flex: 999 1 560px; min-width: 0; display: flex; flex-direction: column; gap: 16px; }
-.queue { flex: 1 1 340px; max-width: 400px; background: var(--surface); border: 1px solid var(--line); border-radius: 16px; display: flex; flex-direction: column; position: sticky; top: 24px; max-height: calc(100vh - 48px); }
+.queue { flex: 1 1 340px; max-width: 400px; background: var(--surface); border: 1px solid var(--line); border-radius: 16px; display: flex; flex-direction: column; }
 .search { display: flex; align-items: center; gap: 12px; height: 52px; padding: 0 16px; border-radius: 12px; background: var(--surface); border: 1px solid var(--line-2); color: var(--muted); }
 .search:focus-within { border-color: var(--accent); }
 .search input { flex: 1; min-width: 0; background: transparent; border: 0; outline: none; color: var(--text); font-size: 15px; }
@@ -169,7 +169,7 @@ select.input { appearance: none; padding-right: 32px; background: var(--bg) url(
 .meter span.over { background: var(--danger); }
 .meter-label { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--muted); margin-top: 8px; }
 .meter-label b { color: var(--text); font-weight: 500; }
-.q-body { padding: 4px 12px 8px; overflow-y: auto; flex: 1; min-height: 80px; }
+.q-body { padding: 4px 12px 12px; }
 .q-group { display: flex; justify-content: space-between; padding: 12px 8px 6px; font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
 .q-item { display: flex; align-items: center; gap: 10px; padding: 4px 4px 4px 8px; border-radius: 8px; min-height: 48px; }
 .q-item:hover { background: var(--surface-2); }
@@ -180,11 +180,12 @@ select.input { appearance: none; padding-right: 32px; background: var(--bg) url(
 .q-item .t small { font-size: 12px; color: var(--muted); }
 .q-item button.sub { border: 0; background: none; padding: 0; text-align: left; font-size: 12px; color: var(--muted); }
 .q-item button.sub:hover { color: var(--accent-2); }
-.q-foot { padding: 16px 20px 20px; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 10px; }
+.q-foot { padding: 16px 20px; border-bottom: 1px solid var(--line); display: flex; flex-direction: column; gap: 10px; }
 .callout { display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; border-radius: 10px; background: var(--warn-soft); font-size: 13px; color: #E9D3A6; }
 .callout svg { color: var(--warn); margin-top: 1px; }
 .callout button { border: 0; background: none; padding: 0; color: var(--accent); text-decoration: underline; font-size: 13px; }
-.q-meta { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--muted); }
+.q-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; font-size: 12px; color: var(--muted); }
+.q-meta > span:last-child { margin-left: auto; }
 .mobile-tabs, .mobile-bar { display: none; }
 
 /* ── Job (sync / optimize) ─────────────────────────────────────────────── */
