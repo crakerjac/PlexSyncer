@@ -1,1 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none"><rect width="64" height="64" rx="14" fill="#12151B"/><g transform="translate(6.8 17.3) scale(1.05)"><rect x="1.2" y="1.2" width="45.6" height="25.6" rx="3" stroke="#34D3BF" stroke-width="2.4"/><rect x="6" y="5" width="36" height="6.5" rx="1.2" fill="#34D3BF" opacity=".4"/><rect x="8" y="14.5" width="32" height="8.5" rx="1.5" fill="#0E1014" stroke="#34D3BF" stroke-width="1.7"/><circle cx="16" cy="18.75" r="3.3" fill="#34D3BF"/><circle cx="16" cy="18.75" r="1.15" fill="#0E1014"/><circle cx="32" cy="18.75" r="2" fill="#34D3BF"/><circle cx="32" cy="18.75" r=".9" fill="#0E1014"/></g></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#12151B"/><g transform="translate(7 17)" fill="none" stroke="#34D3BF" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round">
+  <rect x="1.6" y="1.6" width="46.8" height="26.8" rx="1.6"/>
+  <path d="M1.6 7.2H48.4"/>
+  <path d="M11 11.8H39L42.2 14.4C43.8 15.7 44.4 16.9 44.4 18.3S43.8 20.9 42.2 22.2L39 24.8H11L7.8 22.2C6.2 20.9 5.6 19.7 5.6 18.3S6.2 15.7 7.8 14.4Z"/>
+  <path d="M16 13.9C12.2 13.9 10.4 16 10.4 18.3S12.2 22.7 16 22.7"/>
+  <path d="M34 13.9C37.8 13.9 39.6 16 39.6 18.3S37.8 22.7 34 22.7"/>
+  <rect x="16" y="13.9" width="18" height="8.8" rx=".4"/>
+  <path d="M16 16.4A1.9 1.9 0 0 0 16 20.2" stroke-width="1.5"/>
+  <path d="M34 16.4A1.9 1.9 0 0 1 34 20.2" stroke-width="1.5"/>
+</g></svg>
