@@ -415,8 +415,13 @@ sudo journalctl -u plexsyncer -f
 - **Header:** devices (slots) as chips showing item count and folder size. The last
   device you used opens automatically. On a phone this becomes a dropdown.
 - **Library browser (left):** search across every visible library, one tab per library plus
-  Playlists, filters (All / In queue / Has unwatched) and an A–Z jump rail. Tick an item to
-  queue it; shows get an inline sync-mode picker.
+  Playlists, and an A–Z jump rail (on phones it appears once you scroll into the list; tap or
+  drag along it). Tick an item to queue it; shows get an inline sync-mode picker.
+- **Filters:** in queue / not in queue, genre, watched status (unwatched, in progress,
+  watched — as seen by the device's browse-as user), minimum rating (labelled IMDb, RT or
+  TMDB to match your server's rating source), decade, and sort by title, newest, highest
+  rated or recently added. Filters are kept per library while the page is open. Genre uses
+  Plex's own genre filter, because item listings can truncate genre tags.
 - **Queue (right):** everything queued for the device, grouped by type, with remove
   buttons, a storage bar (against an optional per-device budget), an unsaved-changes badge,
   a warning when the last sync found files that may not play on Android, and

@@ -232,20 +232,79 @@ def _sections(plex, user: str, refresh=False) -> list:
     ], refresh)
 
 
+def _raw(item, name):
+    """Read an attribute straight from the listing XML.
+
+    plexapi re-fetches a partial object from the server when you getattr() an
+    attribute that is missing, so on a 1,500-movie library a plain getattr on
+    e.g. audienceRating could fire hundreds of extra requests.
+    """
+    data = getattr(item, '_data', None)
+    if data is not None:
+        return data.attrib.get(name)
+    return getattr(item, name, None) if name in vars(item) else None
+
+
+def _num(v, cast=float):
+    try:
+        return cast(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _rating(item):
+    """Best single 0-10 rating plus where it came from (imdb / rt / tmdb)."""
+    for value_attr, image_attr in (('audienceRating', 'audienceRatingImage'), ('rating', 'ratingImage')):
+        value = _num(_raw(item, value_attr))
+        if value is None:
+            continue
+        image = (_raw(item, image_attr) or '').lower()
+        source = ('imdb' if 'imdb' in image else 'rt' if 'rottentomatoes' in image
+                  else 'tmdb' if 'themoviedb' in image else '')
+        return round(value, 1), source
+    return None, ''
+
+
+def _item_dict(i, kind):
+    rating, source = _rating(i)
+    d = {'title': i.title, 'year': _num(_raw(i, 'year'), int), 'ratingKey': str(i.ratingKey),
+         'rating': rating, 'ratingSource': source,
+         'addedAt': _num(_raw(i, 'addedAt'), int), 'contentRating': _raw(i, 'contentRating') or ''}
+    if kind == 'show':
+        leaves = _num(_raw(i, 'leafCount'), int)
+        viewed = _num(_raw(i, 'viewedLeafCount'), int) or 0
+        d.update(unwatched=None if leaves is None else max(0, leaves - viewed),
+                 seasons=_num(_raw(i, 'childCount'), int),
+                 watched='watched' if leaves and viewed >= leaves else 'progress' if viewed else 'unwatched')
+    else:
+        views = _num(_raw(i, 'viewCount'), int) or 0
+        offset = _num(_raw(i, 'viewOffset'), int) or 0
+        d['watched'] = 'watched' if views else 'progress' if offset else 'unwatched'
+    return d
+
+
 def _section_items(plex, user: str, key: str, refresh=False) -> list:
     def load():
         section = plex.library.sectionByID(int(key))
-        if section.type == 'show':
-            raw = section.searchShows()
-            items = [{'title': i.title, 'year': getattr(i, 'year', None),
-                      'ratingKey': str(i.ratingKey),
-                      'unwatched': getattr(i, 'unwatchedLeafCount', None),
-                      'seasons': getattr(i, 'childCount', None)} for i in raw]
-        else:
-            items = [{'title': i.title, 'year': getattr(i, 'year', None),
-                      'ratingKey': str(i.ratingKey)} for i in section.all()]
+        raw = section.searchShows() if section.type == 'show' else section.all()
+        items = [_item_dict(i, section.type) for i in raw]
         return sorted(items, key=lambda x: _sort_title(x['title']))
     return _cached(f'items:{user}:{key}', load, refresh)
+
+
+def _genres(plex, user: str, key: str) -> list:
+    def load():
+        section = plex.library.sectionByID(int(key))
+        return sorted({c.title for c in section.listFilterChoices('genre')}, key=str.lower)
+    return _cached(f'genres:{user}:{key}', load)
+
+
+def _genre_keys(plex, user: str, key: str, genre: str) -> list:
+    """ratingKeys in a genre. Uses Plex's own filter: listings can truncate genre tags."""
+    def load():
+        section = plex.library.sectionByID(int(key))
+        return [str(i.ratingKey) for i in section.search(genre=genre)]
+    return _cached(f'genre:{user}:{key}:{genre}', load)
 
 
 def _playlists(plex, user: str, refresh=False) -> list:
@@ -555,6 +614,19 @@ def api_items(key):
         abort(404, 'Library not found')
     return jsonify({'type': sec['type'],
                     'items': _section_items(plex, user, key, request.args.get('refresh') == '1')})
+
+
+@app.get('/api/libraries/<key>/genres')
+def api_genres(key):
+    plex, user = get_browse(request.args.get('slot'))
+    if plex is None:
+        abort(409, 'Not connected to Plex')
+    if not any(sec['key'] == key for sec in _sections(plex, user)):
+        abort(404, 'Library not found')
+    genre = request.args.get('genre')
+    if genre:
+        return jsonify({'genre': genre, 'keys': _genre_keys(plex, user, key, genre)})
+    return jsonify({'genres': _genres(plex, user, key)})
 
 
 @app.get('/api/slots/<slot>')

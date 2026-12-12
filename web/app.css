@@ -121,6 +121,14 @@ select.input { appearance: none; padding-right: 32px; background: var(--bg) url(
 .chip { height: 36px; padding: 0 12px; border-radius: 18px; border: 1px solid var(--line-2); background: transparent; color: var(--text-2); font-size: 13px; }
 .chip[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-2); }
 
+.filters { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: -4px; }
+.fsel { position: relative; }
+.fsel select { height: 36px; padding: 0 30px 0 12px; border-radius: 18px; border: 1px solid var(--line-2); appearance: none; -webkit-appearance: none; color: var(--text-2); font-size: 13px; cursor: pointer;
+  background: transparent url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%239AA3B2' stroke-width='2.5'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") no-repeat right 11px center; }
+.fsel select:hover { border-color: var(--line-3); color: var(--text); }
+.fsel.on select { border-color: var(--accent); background-color: var(--accent-soft); color: var(--accent-2); }
+.fsel option { background: var(--surface); color: var(--text); }
+.fcount { margin-left: auto; font-size: 12px; color: var(--muted); white-space: nowrap; }
 .list-wrap { display: flex; gap: 12px; }
 .list { flex: 1; min-width: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; }
 .list-head, .row { display: grid; grid-template-columns: 34px minmax(0, 1fr) minmax(200px, 270px); gap: 12px; align-items: center; padding: 0 16px; }
@@ -285,7 +293,12 @@ pre.log-text { margin: 0; padding: 0 20px 18px; font: 12px/1.6 var(--mono); colo
   .mobile-bar .btn.big { height: 52px; font-size: 16px; }
   .search { height: 46px; }
   .kbd { display: none; }
-  .toolbar .chips { display: none; }
+  /* filters scroll sideways in one row; each opens the phone's native picker */
+  .filters { flex-wrap: nowrap; overflow-x: auto; margin: -4px -16px 0; padding: 0 16px 2px; scrollbar-width: none; }
+  .filters::-webkit-scrollbar { display: none; }
+  .fsel { flex: none; }
+  .fcount { margin-left: 4px; }
+  .filters .link-btn { flex: none; white-space: nowrap; }
   .tabs { flex-wrap: nowrap; overflow-x: auto; width: 100%; }
   .tab { flex: none; }
   /* Phone: a fixed letter strip on the right edge — tap a letter or drag along it */

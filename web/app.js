@@ -64,7 +64,10 @@ const S = {
   dirty: false,
   libs: [], playlistsCount: 0, activeLib: null,
   items: {},            // library key -> {type, items}
-  search: '', filter: 'all', mtab: 'queue',
+  search: '', mtab: 'queue',
+  filters: {},          // library key -> filter settings (see F())
+  genres: {},           // library key -> [genre names]
+  genreKeys: {},        // 'key|genre' -> Set of ratingKeys
   rows: [],             // row index -> {type, title, item}
   qrows: [],            // queue index -> {type, title}
   timers: {},
@@ -143,6 +146,8 @@ async function loadSlot(name, render = true) {
   S.dirty = false;
   S.items = {};
   S.libs = [];
+  S.genres = {};
+  S.genreKeys = {};
   S.activeLib = null;
   if (render) renderMain();
 }
@@ -231,7 +236,8 @@ async function renderMain() {
     <div class="layout" data-mtab="${S.mtab}">
       <section class="browser" aria-label="Library">
         <label class="search">${icon('search')}<input id="search" type="search" placeholder="Search movies, shows, playlists…" aria-label="Search all libraries" value="${esc(S.search)}" autocomplete="off"><span class="kbd">/</span></label>
-        <div class="toolbar"><div class="tabs" role="tablist" aria-label="Libraries" id="lib-tabs"></div><div class="chips" id="filters"></div></div>
+        <div class="toolbar"><div class="tabs" role="tablist" aria-label="Libraries" id="lib-tabs"></div></div>
+        <div class="filters" id="filters" role="group" aria-label="Filters"></div>
         <div class="list-wrap" id="list-wrap"><div class="list"><div class="empty"><span class="spinner" style="display:inline-block"></span></div></div></div>
       </section>
       <aside class="queue" id="queue" aria-label="Sync queue"></aside>
@@ -266,13 +272,76 @@ function renderTabs() {
     const n = S.items[t.key] ? S.items[t.key].items.length : (t.key === 'playlists' ? S.playlistsCount : '');
     return `<button class="tab" role="tab" data-act="lib" data-key="${esc(t.key)}" aria-selected="${!S.search && t.key === S.activeLib}">${esc(t.title)}${n !== '' ? `<span class="n">${n}</span>` : ''}</button>`;
   }).join('');
-  const active = S.items[S.activeLib];
-  const isShow = active && active.type === 'show';
-  const inQueue = active ? active.items.filter((it) => isSelected(active.type, it.title)).length : 0;
-  $('#filters').innerHTML = `
-    <button class="chip" data-act="filter" data-f="all" aria-pressed="${S.filter === 'all'}">All</button>
-    <button class="chip" data-act="filter" data-f="queue" aria-pressed="${S.filter === 'queue'}">In queue${active ? ` · ${inQueue}` : ''}</button>
-    ${isShow ? `<button class="chip" data-act="filter" data-f="unwatched" aria-pressed="${S.filter === 'unwatched'}">Has unwatched</button>` : ''}`;
+}
+
+// ── Filters ──────────────────────────────────────────────────────────────────
+const FILTER_DEFAULTS = { queue: 'any', genre: '', watched: 'any', rating: 0, decade: '', sort: 'title' };
+const F = (key = S.activeLib) => (S.filters[key] = S.filters[key] || { ...FILTER_DEFAULTS });
+const filtersActive = (f) => Object.keys(FILTER_DEFAULTS).some((k) => k !== 'sort' && String(f[k]) !== String(FILTER_DEFAULTS[k]));
+
+// Which rating source most items use (IMDb, Rotten Tomatoes, TMDB) decides the label.
+function ratingSource(items) {
+  const n = {};
+  for (const it of items) if (it.ratingSource) n[it.ratingSource] = (n[it.ratingSource] || 0) + 1;
+  return Object.keys(n).sort((a, b) => n[b] - n[a])[0] || '';
+}
+const RATING_NAMES = { imdb: 'IMDb', rt: 'RT', tmdb: 'TMDB' };
+const fmtRating = (r, src) => (src === 'rt' ? `${Math.round(r * 10)}%` : r.toFixed(1));
+
+function renderFilters(shown) {
+  const el = $('#filters');
+  if (!el) return;
+  const lib = S.items[S.activeLib];
+  if (S.search.trim() || !lib) { el.innerHTML = ''; return; }
+  const f = F();
+  const type = lib.type;
+  const sel = (name, label, opts) => {
+    const val = String(f[name]);
+    const on = val !== String(FILTER_DEFAULTS[name]);
+    return `<label class="fsel ${on ? 'on' : ''}"><select data-filter="${name}" aria-label="${label}">${
+      opts.map(([v, t]) => `<option value="${esc(v)}" ${String(v) === val ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select></label>`;
+  };
+  const inQueue = lib.items.filter((it) => isSelected(type, it.title)).length;
+  let html = sel('queue', 'Queue', [['any', 'All titles'], ['in', `In queue · ${inQueue}`], ['out', 'Not in queue']]);
+  if (type !== 'playlist') {
+    const genres = S.genres[S.activeLib];
+    html += sel('genre', 'Genre', [['', genres ? 'All genres' : 'Genres…'], ...(genres || []).map((g) => [g, g])]);
+    html += sel('watched', 'Watched status', [['any', 'Any status'], ['unwatched', 'Unwatched'], ['progress', 'In progress'], ['watched', 'Watched']]);
+    const src = ratingSource(lib.items);
+    if (src || lib.items.some((it) => it.rating != null)) {
+      const name = RATING_NAMES[src] || 'Rating';
+      html += sel('rating', 'Minimum rating', [[0, 'Any rating'], ...[6, 7, 8, 9].map((r) => [r, `${name} ${src === 'rt' ? r * 10 + '%' : r}+`])]);
+    }
+    const decades = [...new Set(lib.items.filter((it) => it.year).map((it) => Math.floor(it.year / 10) * 10))].sort((a, b) => b - a);
+    if (decades.length > 1) html += sel('decade', 'Decade', [['', 'Any year'], ...decades.map((d) => [d, `${d}s`])]);
+  }
+  html += sel('sort', 'Sort', [['title', 'Sort: Title'], ...(type !== 'playlist' ? [['year', 'Newest first'], ['rating', 'Highest rated'], ['added', 'Recently added']] : [])]);
+  html += `<span class="fcount">${shown === lib.items.length ? plural(shown, 'title') : `${shown} of ${lib.items.length}`}</span>`;
+  if (filtersActive(f)) html += '<button class="link-btn" data-act="clear-filters">Clear filters</button>';
+  el.innerHTML = html;
+}
+
+async function ensureGenres(key) {
+  if (S.genres[key] || S.items[key].type === 'playlist') return;
+  try {
+    S.genres[key] = (await api('GET', `/api/libraries/${encodeURIComponent(key)}/genres?slot=${encodeURIComponent(S.slot)}`)).genres;
+  } catch (_) { S.genres[key] = []; }
+  if (key === S.activeLib) renderFilters(S.lastShown);
+}
+
+async function setFilter(name, value) {
+  const f = F();
+  f[name] = name === 'rating' ? Number(value) : value;
+  if (name === 'genre' && value) {
+    const k = `${S.activeLib}|${value}`;
+    if (!S.genreKeys[k]) {
+      try {
+        const r = await api('GET', `/api/libraries/${encodeURIComponent(S.activeLib)}/genres?slot=${encodeURIComponent(S.slot)}&genre=${encodeURIComponent(value)}`);
+        S.genreKeys[k] = new Set(r.keys);
+      } catch (e) { toast(e.message, true); f.genre = ''; }
+    }
+  }
+  renderList();
 }
 
 async function ensureItems(key) {
@@ -290,9 +359,23 @@ function isSelected(type, title) {
 }
 
 function applyFilter(type, items) {
-  if (S.filter === 'queue') return items.filter((it) => isSelected(type, it.title));
-  if (S.filter === 'unwatched' && type === 'show') return items.filter((it) => it.unwatched > 0);
-  return items;
+  const f = F();
+  let out = items;
+  if (f.queue === 'in') out = out.filter((it) => isSelected(type, it.title));
+  else if (f.queue === 'out') out = out.filter((it) => !isSelected(type, it.title));
+  if (type !== 'playlist') {
+    const keys = f.genre && S.genreKeys[`${S.activeLib}|${f.genre}`];
+    if (keys) out = out.filter((it) => keys.has(it.ratingKey));
+    if (f.watched !== 'any') out = out.filter((it) => it.watched === f.watched);
+    if (f.rating) out = out.filter((it) => it.rating != null && it.rating >= f.rating);
+    if (f.decade) { const d = Number(f.decade); out = out.filter((it) => it.year >= d && it.year < d + 10); }
+  }
+  const by = {
+    year: (a, b) => (b.year || 0) - (a.year || 0),
+    rating: (a, b) => (b.rating ?? -1) - (a.rating ?? -1),
+    added: (a, b) => (b.addedAt || 0) - (a.addedAt || 0),
+  }[f.sort];
+  return by ? [...out].sort(by) : out; // server already sorts by title
 }
 
 async function renderList() {
@@ -314,6 +397,8 @@ async function renderList() {
       groups += `<div class="group-head">${esc(name)} · ${hits.length}</div>` + hits.map((it) => rowHtml(lib.type, it)).join('');
     }
     renderTabs();
+    renderFilters();
+    wrap.classList.remove('has-rail');
     wrap.innerHTML = `<div class="list">${total ? groups : `<div class="empty"><h3>No matches</h3><p>Nothing in your libraries matches “${esc(S.search)}”.</p></div>`}</div>`;
     return;
   }
@@ -323,7 +408,11 @@ async function renderList() {
   }
   const lib = await ensureItems(S.activeLib);
   renderTabs();
+  ensureGenres(S.activeLib);
   const items = applyFilter(lib.type, lib.items);
+  S.lastShown = items.length;
+  renderFilters(items.length);
+  const byTitle = F().sort === 'title';
   const cls = lib.type === 'show' ? 'shows' : lib.type === 'movie' ? 'movies' : 'playlists';
   const head = lib.type === 'show'
     ? '<div class="list-head"><span></span><span>Show</span><span>Sync mode</span></div>'
@@ -334,15 +423,15 @@ async function renderList() {
   for (const it of items) {
     const L = letterOf(it.title);
     present.add(L);
-    body += rowHtml(lib.type, it, L !== lastLetter ? L : null);
+    body += rowHtml(lib.type, it, byTitle && L !== lastLetter ? L : null);
     lastLetter = L;
   }
   if (!items.length) {
-    body = S.filter === 'queue'
-      ? '<div class="empty"><h3>Nothing from this library yet</h3><p>Switch to All and tick what you want on this device.</p></div>'
+    body = filtersActive(F())
+      ? '<div class="empty"><h3>No titles match these filters</h3><p><button class="btn sm" data-act="clear-filters">Clear filters</button></p></div>'
       : '<div class="empty"><h3>Nothing to show</h3></div>';
   }
-  const rail = lib.type !== 'playlist' && items.length > 12
+  const rail = byTitle && lib.type !== 'playlist' && items.length > 12
     ? `<nav class="rail" aria-label="Jump to letter">${LETTERS.map((L) => `<button data-act="jump" data-l="${L}" class="${present.has(L) ? '' : 'none'}" aria-label="Jump to ${L === '#' ? 'numbers' : L}">${L}</button>`).join('')}</nav>`
     : '';
   wrap.classList.toggle('has-rail', !!rail);
@@ -355,11 +444,15 @@ function rowHtml(type, it, anchorLetter = null) {
   const on = isSelected(type, it.title);
   const year = it.year ? ` <span>${esc(it.year)}</span>` : '';
   let meta = '';
+  const ratingTxt = it.rating != null ? `${RATING_NAMES[it.ratingSource] || '★'} ${fmtRating(it.rating, it.ratingSource)}` : '';
   if (type === 'show') {
     const parts = [];
     if (it.unwatched != null) parts.push(it.unwatched > 0 ? `${it.unwatched} unwatched` : 'Watched');
     if (it.seasons) parts.push(plural(it.seasons, 'season'));
+    if (ratingTxt) parts.push(ratingTxt);
     meta = parts.join(' · ');
+  } else if (type === 'movie') {
+    meta = [ratingTxt, it.watched === 'watched' ? 'Watched' : it.watched === 'progress' ? 'In progress' : ''].filter(Boolean).join(' · ');
   } else if (type === 'playlist') {
     meta = plural(it.count, 'item');
   }
@@ -394,12 +487,12 @@ function toggleItem(i, on) {
   setDirty();
   const box = document.querySelector(`.check[data-i="${i}"]`);
   const row = box && box.closest('.row');
-  if (!row || S.filter === 'queue') { renderList(); return; }
+  if (!row || F().queue !== 'any') { renderList(); return; }
   // Re-render just this row: with libraries of 1,000+ items a full redraw is slow on phones.
   const tmp = document.createElement('div');
   tmp.innerHTML = rowHtml(type, S.rows[i].item, row.dataset.letter || null);
   row.replaceWith(tmp.firstElementChild);
-  renderTabs();
+  renderFilters(S.lastShown); // refresh the "In queue · N" count
 }
 
 // ── Letter rail (desktop click, phone tap or drag) ──────────────────────────
@@ -951,7 +1044,7 @@ document.addEventListener('click', async (e) => {
       const si = $('#search'); if (si) si.value = '';
       renderList(); break;
     }
-    case 'filter': S.filter = el.dataset.f; renderList(); break;
+    case 'clear-filters': S.filters[S.activeLib] = { ...FILTER_DEFAULTS, sort: F().sort }; renderList(); break;
     case 'mtab': S.mtab = el.dataset.tab; renderMain(); break;
     case 'add': toggleItem(i, true); break;
     case 'jump':
@@ -1021,6 +1114,7 @@ document.addEventListener('click', async (e) => {
 document.addEventListener('change', async (e) => {
   const t = e.target;
   if (t.matches('.check')) toggleItem(Number(t.dataset.i), t.checked);
+  else if (t.dataset.filter) setFilter(t.dataset.filter, t.value);
   else if (t.id === 'device-select') switchSlot(t.value);
   else if (t.matches('.mode-select')) {
     const { title } = S.rows[Number(t.dataset.i)];

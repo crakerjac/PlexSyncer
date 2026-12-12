@@ -13,10 +13,13 @@ import pytest
 
 
 class _Item:
-    def __init__(self, rk, title, year, unwatched=None, seasons=None):
-        self.ratingKey, self.title, self.year = rk, title, year
+    """Mimics a partial plexapi object: attributes come from the listing XML."""
+    def __init__(self, rk, title, year, unwatched=None, seasons=None, genres=(), **xml):
+        self.ratingKey, self.title, self.genre_names = rk, title, genres
+        attrib = {'year': str(year), **{k: str(v) for k, v in xml.items()}}
         if unwatched is not None:
-            self.unwatchedLeafCount, self.childCount = unwatched, seasons
+            attrib.update(leafCount='10', viewedLeafCount=str(10 - unwatched), childCount=str(seasons))
+        self._data = types.SimpleNamespace(attrib=attrib)
 
 
 class _Section:
@@ -29,11 +32,22 @@ class _Section:
     def searchShows(self):
         return self._items
 
+    def listFilterChoices(self, field):
+        assert field == 'genre'
+        return [types.SimpleNamespace(title=g) for g in sorted({g for i in self._items for g in i.genre_names})]
+
+    def search(self, genre=None):
+        return [i for i in self._items if genre in i.genre_names]
+
 
 class _Library:
     def __init__(self):
         self._s = [
-            _Section(1, 'Movies', 'movie', [_Item(1, 'Arrival', 2016), _Item(2, 'The Iron Giant', 1999)]),
+            _Section(1, 'Movies', 'movie', [
+                _Item(1, 'Arrival', 2016, genres=('Drama', 'Sci-Fi'), audienceRating=7.9,
+                      audienceRatingImage='imdb://image.rating', viewCount=2, addedAt=1700000000),
+                _Item(2, 'The Iron Giant', 1999, genres=('Animation',), rating=9.6,
+                      ratingImage='rottentomatoes://image.rating.ripe', viewOffset=120000)]),
             _Section(2, 'TV Shows', 'show', [_Item(3, 'Severance', 2022, 9, 2), _Item(4, 'The Bear', 2022, 0, 3)]),
             _Section(3, 'Music', 'artist', []),
         ]
@@ -102,7 +116,20 @@ def test_state_and_libraries(client):
     shows = c.get('/api/libraries/2/items').get_json()['items']
     # sorted ignoring leading articles: "The Bear" sorts under B
     assert [s['title'] for s in shows] == ['The Bear', 'Severance']
-    assert shows[0] == {'title': 'The Bear', 'year': 2022, 'ratingKey': '4', 'unwatched': 0, 'seasons': 3}
+    bear = shows[0]
+    assert (bear['unwatched'], bear['seasons'], bear['watched']) == (0, 3, 'watched')
+    assert shows[1]['watched'] == 'progress'   # Severance: 1 of 10 watched
+
+
+def test_movie_fields_and_genres(client):
+    c, _ = client
+    movies = {m['title']: m for m in c.get('/api/libraries/1/items').get_json()['items']}
+    assert movies['Arrival']['rating'] == 7.9 and movies['Arrival']['ratingSource'] == 'imdb'
+    assert movies['Arrival']['watched'] == 'watched' and movies['Arrival']['addedAt'] == 1700000000
+    assert movies['The Iron Giant']['ratingSource'] == 'rt' and movies['The Iron Giant']['watched'] == 'progress'
+    assert c.get('/api/libraries/1/genres').get_json()['genres'] == ['Animation', 'Drama', 'Sci-Fi']
+    assert c.get('/api/libraries/1/genres?genre=Drama').get_json()['keys'] == ['1']
+    assert c.get('/api/libraries/99/genres').status_code == 404
 
 
 def test_legacy_show_config_is_normalized(client):
