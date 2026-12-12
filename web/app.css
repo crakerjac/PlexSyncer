@@ -290,7 +290,9 @@ pre.log-text { margin: 0; padding: 0 20px 18px; font: 12px/1.6 var(--mono); colo
   .tab { flex: none; }
   /* Phone: a fixed letter strip on the right edge — tap a letter or drag along it */
   .list-wrap.has-rail { padding-right: 22px; }
-  .rail { position: fixed; right: 2px; top: 188px; bottom: calc(var(--bar-h, 136px) + 8px); align-self: stretch; padding: 0; justify-content: space-between; z-index: 20; touch-action: none; user-select: none; -webkit-user-select: none; }
+  /* Hidden until the list reaches the top of the screen (app.js adds .show), so it never covers the search box or tabs */
+  .rail { position: fixed; right: 2px; top: 8px; bottom: calc(var(--bar-h, 136px) + 8px); align-self: stretch; padding: 0; justify-content: space-between; z-index: 20; touch-action: none; user-select: none; -webkit-user-select: none; opacity: 0; pointer-events: none; transition: opacity .15s; }
+  .rail.show { opacity: 1; pointer-events: auto; }
   .rail button { width: 22px; flex: 1 1 0; min-height: 0; max-height: 22px; padding: 0; font-size: 10px; font-weight: 600; color: var(--accent-2); }
   .rail button.none { color: var(--muted); }
   .list { border-radius: 12px; }

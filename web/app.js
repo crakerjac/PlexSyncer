@@ -347,6 +347,7 @@ async function renderList() {
     : '';
   wrap.classList.toggle('has-rail', !!rail);
   wrap.innerHTML = `<div class="list ${cls}">${head}${body}</div>${rail}`;
+  updateRail();
 }
 
 function rowHtml(type, it, anchorLetter = null) {
@@ -411,6 +412,18 @@ function jumpTo(L, smooth) {
   const row = rows.find((r) => LETTERS.indexOf(r.dataset.letter) >= want) || rows[rows.length - 1];
   if (row) row.scrollIntoView({ behavior: smooth ? 'smooth' : 'auto', block: 'start' });
 }
+
+// Phone only: show the fixed rail once the list's top edge has scrolled up past the search box and tabs.
+function updateRail() {
+  const rail = $('.rail');
+  const list = $('#list-wrap .list');
+  if (!rail || !list) return;
+  rail.classList.toggle('show', list.getBoundingClientRect().top < 12);
+}
+let railFrame = 0;
+const queueRailUpdate = () => { if (!railFrame) railFrame = requestAnimationFrame(() => { railFrame = 0; updateRail(); }); };
+window.addEventListener('scroll', queueRailUpdate, { passive: true });
+window.addEventListener('resize', queueRailUpdate);
 
 function railBubble(L) {
   let b = $('#rail-bubble');
