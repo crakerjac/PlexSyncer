@@ -31,7 +31,7 @@ const ICONS = {
   stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
 };
 const icon = (name, cls = '') => `<svg class="i ${cls}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name]}</svg>`;
-const LOGO = '<svg width="34" height="34" viewBox="0 0 34 34" aria-hidden="true"><rect x="2" y="7" width="30" height="20" rx="4" fill="none" stroke="#34D3BF" stroke-width="2"/><circle cx="11" cy="17" r="3.5" fill="none" stroke="#34D3BF" stroke-width="2"/><circle cx="23" cy="17" r="3.5" fill="none" stroke="#34D3BF" stroke-width="2"/><path d="M11 13.5h12" stroke="#34D3BF" stroke-width="2"/></svg>';
+const LOGO = '<svg width="44" height="26" aria-hidden="true" viewBox="0 0 48 28" fill="none"><rect x="1.2" y="1.2" width="45.6" height="25.6" rx="3" stroke="#34D3BF" stroke-width="2.4"/><rect x="6" y="5" width="36" height="6.5" rx="1.2" fill="#34D3BF" opacity=".4"/><rect x="8" y="14.5" width="32" height="8.5" rx="1.5" fill="#0E1014" stroke="#34D3BF" stroke-width="1.7"/><circle cx="16" cy="18.75" r="3.3" fill="#34D3BF"/><circle cx="16" cy="18.75" r="1.15" fill="#0E1014"/><circle cx="32" cy="18.75" r="2" fill="#34D3BF"/><circle cx="32" cy="18.75" r=".9" fill="#0E1014"/></svg>'; // VHS cassette (web/icons/logo.svg)
 
 function fmtGB(gb) {
   if (gb == null) return '—';
@@ -275,7 +275,7 @@ function renderTabs() {
 }
 
 // ── Filters ──────────────────────────────────────────────────────────────────
-const FILTER_DEFAULTS = { queue: 'any', genre: '', watched: 'any', rating: 0, decade: '', sort: 'title' };
+const FILTER_DEFAULTS = { genre: '', watched: 'any', rating: 0, decade: '', sort: 'title' };
 const F = (key = S.activeLib) => (S.filters[key] = S.filters[key] || { ...FILTER_DEFAULTS });
 const filtersActive = (f) => Object.keys(FILTER_DEFAULTS).some((k) => k !== 'sort' && String(f[k]) !== String(FILTER_DEFAULTS[k]));
 
@@ -301,8 +301,7 @@ function renderFilters(shown) {
     return `<label class="fsel ${on ? 'on' : ''}"><select data-filter="${name}" aria-label="${label}">${
       opts.map(([v, t]) => `<option value="${esc(v)}" ${String(v) === val ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select></label>`;
   };
-  const inQueue = lib.items.filter((it) => isSelected(type, it.title)).length;
-  let html = sel('queue', 'Queue', [['any', 'All titles'], ['in', `In queue · ${inQueue}`], ['out', 'Not in queue']]);
+  let html = '';
   if (type !== 'playlist') {
     const genres = S.genres[S.activeLib];
     html += sel('genre', 'Genre', [['', genres ? 'All genres' : 'Genres…'], ...(genres || []).map((g) => [g, g])]);
@@ -361,8 +360,6 @@ function isSelected(type, title) {
 function applyFilter(type, items) {
   const f = F();
   let out = items;
-  if (f.queue === 'in') out = out.filter((it) => isSelected(type, it.title));
-  else if (f.queue === 'out') out = out.filter((it) => !isSelected(type, it.title));
   if (type !== 'playlist') {
     const keys = f.genre && S.genreKeys[`${S.activeLib}|${f.genre}`];
     if (keys) out = out.filter((it) => keys.has(it.ratingKey));
@@ -487,12 +484,11 @@ function toggleItem(i, on) {
   setDirty();
   const box = document.querySelector(`.check[data-i="${i}"]`);
   const row = box && box.closest('.row');
-  if (!row || F().queue !== 'any') { renderList(); return; }
+  if (!row) { renderList(); return; }
   // Re-render just this row: with libraries of 1,000+ items a full redraw is slow on phones.
   const tmp = document.createElement('div');
   tmp.innerHTML = rowHtml(type, S.rows[i].item, row.dataset.letter || null);
   row.replaceWith(tmp.firstElementChild);
-  renderFilters(S.lastShown); // refresh the "In queue · N" count
 }
 
 // ── Letter rail (desktop click, phone tap or drag) ──────────────────────────
@@ -556,10 +552,7 @@ function renderQueue() {
     if (!entries.length) return '';
     return `<div class="q-group"><span>${name}</span><span>${entries.length}</span></div>` + entries.map(([title, sub, subAct]) => {
       const qi = S.qrows.push({ type, title }) - 1;
-      const subHtml = subAct
-        ? `<button class="sub" data-act="sheet-q" data-qi="${qi}">${esc(sub)}</button>`
-        : `<small>${esc(sub)}</small>`;
-      return `<div class="q-item"><span class="t"><span>${esc(title)}</span>${subHtml}</span>
+      return `<div class="q-item"><button class="t" data-act="q-open" data-qi="${qi}" title="${subAct ? 'Change sync mode' : 'Details'}"><span>${esc(title)}</span><small class="${subAct ? 'mode-link' : ''}">${esc(sub)}</small></button>
         <button class="icon-btn flat" data-act="remove" data-qi="${qi}" aria-label="Remove ${esc(title)} from queue">${icon('x')}</button></div>`;
     }).join('');
   };
@@ -940,6 +933,45 @@ function dialog({ title, body, confirm = 'OK', danger = false, input = null }) {
   });
 }
 
+function findItem(type, title) {
+  for (const lib of Object.values(S.items)) {
+    if (lib.type !== type) continue;
+    const it = lib.items.find((x) => x.title === title);
+    if (it) return it;
+  }
+  return null;
+}
+
+// Movies and playlists have no sync mode; same window style, with details and Remove.
+function openItemSheet(type, title, item) {
+  const facts = [];
+  if (item) {
+    if (item.year) facts.push(String(item.year));
+    if (item.rating != null) facts.push(`${RATING_NAMES[item.ratingSource] || 'Rating'} ${fmtRating(item.rating, item.ratingSource)}`);
+    if (item.contentRating) facts.push(item.contentRating);
+    if (type === 'movie') facts.push({ watched: 'Watched', progress: 'In progress', unwatched: 'Unwatched' }[item.watched] || '');
+    if (type === 'playlist') facts.push(plural(item.count, 'item'));
+  }
+  const root = $('#sheet-root');
+  root.innerHTML = `<div class="scrim" id="scrim"><section class="sheet" role="dialog" aria-modal="true" aria-label="${esc(title)}">
+    <span class="grab"></span>
+    <div><h2>${esc(title)}</h2><p>${esc(facts.filter(Boolean).join(' · ') || (type === 'movie' ? 'Movie' : 'Playlist'))}</p></div>
+    <p style="margin:0">${type === 'movie' ? 'The whole movie and its subtitles' : 'Every item in this playlist'} sync to ${esc(S.slot)}.</p>
+    <div class="grid2" style="grid-template-columns:1fr 1fr"><button type="button" class="btn big danger" style="border:1px solid var(--line-2)" data-sheet="remove">Remove</button><button type="button" class="btn big primary" data-sheet="done">Done</button></div>
+  </section></div>`;
+  root.onclick = (e) => {
+    const act = e.target.closest('[data-sheet]');
+    if (e.target.id !== 'scrim' && !act) return;
+    if (act && act.dataset.sheet === 'remove') {
+      (type === 'movie' ? S.sel.movies : S.sel.playlists).delete(title);
+      setDirty();
+      renderList();
+    }
+    root.onclick = null;
+    closeSheet();
+  };
+}
+
 function closeSheet() { const r = $('#sheet-root'); if (r) r.innerHTML = ''; }
 
 const NEXT_COUNTS = [1, 3, 5, 10, 15, 20];
@@ -1052,10 +1084,17 @@ document.addEventListener('click', async (e) => {
       if (!S.railTapped || Date.now() - S.railTapped > 600) jumpTo(el.dataset.l, false);
       break;
     case 'sheet': openModeSheet(S.rows[i].title, S.rows[i].item); break;
-    case 'sheet-q': {
-      const { title } = S.qrows[Number(el.dataset.qi)];
-      const r = S.rows.find((x) => x.type === 'show' && x.title === title);
-      openModeSheet(title, r && r.item);
+    case 'q-open': {
+      const { type, title } = S.qrows[Number(el.dataset.qi)];
+      let item = findItem(type, title);
+      if (!item && S.app.connected) {
+        // e.g. a show clicked while the Movies tab is open: load the libraries of that type first
+        const keys = type === 'playlist' ? ['playlists'] : S.libs.filter((l) => l.type === type).map((l) => l.key);
+        try { await Promise.all(keys.map(ensureItems)); } catch (_) { /* window still opens without details */ }
+        item = findItem(type, title);
+      }
+      if (type === 'show') openModeSheet(title, item);
+      else openItemSheet(type, title, item);
       break;
     }
     case 'remove': removeFromQueue(Number(el.dataset.qi)); break;
