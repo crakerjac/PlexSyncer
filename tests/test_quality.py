@@ -87,17 +87,45 @@ def test_transcode_command_scales_and_caps(tmp_path, monkeypatch):
     monkeypatch.setattr(po, '_vaapi_available', lambda d: True)
     monkeypatch.setattr(po, '_run_ffmpeg', lambda cmd, dst: cmds.append(cmd) or False)
     monkeypatch.setattr(po, '_cancel_requested', lambda: False)
+    j = ' '.join
+    # needs scaling: never on the GPU (scale_vaapi fails on i965) -> starts at tier 1
     po.transcode_file('/src/in.mkv', str(tmp_path / 'o.mp4'), preset=P480,
                       media=_media(1080, 8000, width=1920), hw_decode=True)
-    full, enc_only, x264 = (' '.join(c) for c in cmds)
-    assert 'scale_vaapi=w=854:h=480:format=nv12' in full and '-maxrate 1372k' in full
-    assert 'scale=-2:480,format=nv12,hwupload' in enc_only and '-b:a 128k' in enc_only
+    enc_only, x264 = (j(c) for c in cmds)
+    assert 'scale_vaapi' not in enc_only + x264
+    assert 'scale=-2:480,format=nv12,hwupload' in enc_only and '-maxrate 1372k' in enc_only
+    assert '-b:a 128k' in enc_only
     assert 'scale=-2:480' in x264 and '-crf 23 -maxrate 1372k' in x264
+    cmds.clear()
+    # right size, too high a bitrate: GPU decode + encode, fail fast, no filters
+    po.transcode_file('/src/in.mkv', str(tmp_path / 'o.mp4'), preset=P480,
+                      media=_media(480, 6000), hw_decode=True)
+    full = cmds[0]
+    assert len(cmds) == 3 and '-xerror' in full and '-vf' not in full
+    assert j(full).startswith('ffmpeg -y -xerror -hwaccel vaapi') and '-maxrate 1372k' in j(full)
     cmds.clear()
     # codec fix: no scaling, constant quality, global audio bitrate
     po.transcode_file('/src/in.avi', str(tmp_path / 'o.mp4'), media=_media(480, 1200, codec='mpeg4'))
     assert len(cmds) == 2 and cmds[0][cmds[0].index('-vf') + 1] == 'format=nv12,hwupload'
-    assert '-global_quality 23' in ' '.join(cmds[0]) and '-b:a 256k' in ' '.join(cmds[0])
+    assert '-global_quality 23' in j(cmds[0]) and '-b:a 256k' in j(cmds[0])
+
+
+def test_ffmpeg_failure_report(tmp_path, monkeypatch, capsys):
+    import plex_optimize as po
+    log = tmp_path / 'ff.log'
+    monkeypatch.setattr(po, 'FFMPEG_ERROR_LOG', str(log))
+    out = """[AVHWDeviceContext @ 0x1] libva: dlopen of /usr/lib/x86_64-linux-gnu/dri/iHD_drv_video.so failed: undefined symbol
+frame=  100 fps=50 q=-0.0 size=1kB time=00:00:04
+[vf#0:0 @ 0x2] Error while filtering: Cannot allocate memory
+Failed to inject frame into filter network: Cannot allocate memory
+[aac @ 0x3] Qavg: 647.850
+Conversion failed!"""
+    po._report_ffmpeg_failure(['ffmpeg', '-i', '/a b.mkv'], 244, out)
+    printed = capsys.readouterr().out
+    assert 'code 244' in printed and 'Cannot allocate memory' in printed
+    assert 'iHD_drv_video' not in printed and 'Qavg' not in printed and 'frame=' not in printed
+    saved = log.read_text()
+    assert '"/a b.mkv"' in saved and 'iHD_drv_video' in saved   # full output kept
 
 
 def test_sync_prefers_preset_copy_and_swaps_links(tmp_path, capsys):

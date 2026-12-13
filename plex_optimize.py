@@ -50,7 +50,7 @@ from plexapi.video import Show
 
 from quality_presets import (
     pick_best_media, slot_preset, preset_dir, exceeds_preset, find_cached,
-    media_height, media_width, video_kbps, QUALITY_PRESETS,
+    media_height, video_kbps, QUALITY_PRESETS,
 )
 
 # ── Constants ─────────────────────────────────────────────────────────────────
@@ -428,6 +428,38 @@ def _check_cancel() -> bool:
     return _CANCELLED
 
 
+FFMPEG_ERROR_LOG = '/tmp/plexsyncer_ffmpeg_error.log'
+
+# Noise that shows up on every run on some systems and isn't the failure:
+# libva tries the iHD driver first and falls back to i965 when it won't load.
+_FFMPEG_NOISE = re.compile(r'iHD_drv_video|^\s*lib(av|sw|post)\w+\s+\d')
+_FFMPEG_ERR   = re.compile(r'error|failed|invalid|cannot|unable|not supported|no such', re.I)
+
+
+def _report_ffmpeg_failure(cmd: list, rc: int, output: str) -> None:
+    """Print the lines that explain an ffmpeg failure, and keep the full
+    output (with the command) in FFMPEG_ERROR_LOG for anything deeper."""
+    lines = [l for l in output.splitlines() if l.strip() and not _FFMPEG_NOISE.search(l)]
+    errors, seen = [], set()
+    for l in lines:
+        if _FFMPEG_ERR.search(l) and l not in seen and not l.lstrip().startswith('frame='):
+            seen.add(l)
+            errors.append(l)
+    print(f'    ffmpeg exited with code {rc}:')
+    for l in (errors[:8] or lines[-5:]):
+        print(f'      {l.strip()}')
+    if len(errors) > 8:
+        print(f'      … {len(errors) - 8} more')
+    try:
+        with open(FFMPEG_ERROR_LOG, 'a', encoding='utf-8') as f:
+            f.write(f'\n===== {datetime.now().isoformat(timespec="seconds")}  exit {rc}\n')
+            f.write(' '.join(f'"{a}"' if ' ' in a else a for a in cmd) + '\n\n')
+            f.write(output)
+        print(f'    Full ffmpeg output: {FFMPEG_ERROR_LOG}')
+    except OSError:
+        pass
+
+
 def _run_ffmpeg(cmd: list, dst: str) -> bool:
     """Run ffmpeg writing to dst. Polls for the cancel sentinel and kills
     ffmpeg if it appears. Removes dst on any failure/cancel.
@@ -464,9 +496,7 @@ def _run_ffmpeg(cmd: list, dst: str) -> bool:
                 print('    [CANCELLED] ffmpeg stopped, partial file removed.')
             else:
                 out.seek(0)
-                lines = [l for l in out.read().splitlines() if l.strip()]
-                for line in lines[-5:]:
-                    print(f'    {line}')
+                _report_ffmpeg_failure(cmd, proc.returncode, out.read())
         # Failure or cancel — never leave a partial file behind.
         try:
             if os.path.exists(dst):
@@ -501,8 +531,13 @@ def transcode_file(
     With a device quality preset (see quality_presets.py) the output is also
     scaled down to the preset's height and its bitrate is capped.
 
-    Tier 0 (preset + hw_decode only): full VAAPI — hardware decode, scale and
-            encode. Much faster for 1080p/4K H.264/HEVC sources.
+    Tier 0 (preset + hw_decode, no resize needed): hardware decode and encode
+            on the GPU — the same pipeline as a KMTTG VAAPI profile. Runs with
+            -xerror so any problem stops it at once and the next tier starts,
+            instead of grinding through the whole file first.
+            Resizing never runs on the GPU: scale_vaapi fails with "Cannot
+            allocate memory" on the i965 driver (seen on Coffee Lake), so
+            files that need scaling start at Tier 1.
     Tier 1: VAAPI encode-only (software decode, hardware encode via Intel iGPU).
             Old codecs (mpeg4, mpeg2, etc.) always fail hwaccel_output_format
             vaapi, so they start here.
@@ -523,7 +558,6 @@ def transcode_file(
 
     # Scaling and rate control for a device preset. Never scale up.
     src_h = media_height(media) if media is not None else None
-    src_w = media_width(media) if media is not None else None
     target_h = preset['height'] if preset and src_h and src_h > preset['height'] else None
     if preset:
         vk = video_kbps(preset)
@@ -539,20 +573,14 @@ def transcode_file(
 
     vaapi_ok = _vaapi_available(vaapi_device)
 
-    if vaapi_ok and preset and hw_decode and (src_w or not target_h):
-        print('    Encoding via VAAPI (hardware decode + scale)...', flush=True)
-        if target_h:
-            target_w = max(2, round(src_w * target_h / src_h / 2) * 2)
-            vf = f'scale_vaapi=w={target_w}:h={target_h}:format=nv12'
-        else:
-            vf = 'scale_vaapi=format=nv12'
+    if vaapi_ok and preset and hw_decode and not target_h:
+        print('    Encoding via VAAPI (hardware decode + encode)...', flush=True)
         cmd0 = [
-            'ffmpeg', '-y',
+            'ffmpeg', '-y', '-xerror',
             '-hwaccel', 'vaapi', '-hwaccel_device', vaapi_device,
             '-hwaccel_output_format', 'vaapi',
             '-i', src,
             '-movflags', '+faststart',
-            '-vf', vf,
             '-c:v', 'h264_vaapi',
         ] + vaapi_rate + common_audio + ['-f', 'mp4', dst]
         if _run_ffmpeg(cmd0, dst):
