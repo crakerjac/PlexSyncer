@@ -69,6 +69,8 @@ select.input { appearance: none; padding-right: 32px; background: var(--bg) url(
 .hint.bad { color: var(--warn-text); }
 .pill { font-size: 12px; padding: 4px 8px; border-radius: 6px; white-space: nowrap; }
 .pill.warn { background: rgba(245, 185, 74, 0.14); color: #F5C26B; }
+.pill.quality { background: var(--accent-soft); color: var(--accent-2); border: 0; cursor: pointer; font: inherit; font-size: 12px; }
+.pill.quality:hover { color: var(--text); }
 .pill.ok { background: rgba(61, 220, 132, 0.10); color: var(--ok-text); }
 .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); flex: none; display: inline-block; }
 .dot.off { background: var(--danger); }
@@ -108,6 +110,17 @@ select.input { appearance: none; padding-right: 32px; background: var(--bg) url(
 .layout { display: flex; flex-wrap: wrap; gap: 24px; padding: 24px 32px 48px; align-items: flex-start; }
 .browser { flex: 999 1 560px; min-width: 0; display: flex; flex-direction: column; gap: 16px; }
 .queue { flex: 1 1 340px; max-width: 400px; background: var(--surface); border: 1px solid var(--line); border-radius: 16px; display: flex; flex-direction: column; }
+/* Desktop, too narrow for side by side: the flex row wraps (browser basis 560 +
+   gap 24 + queue basis 340 = 924px). Put the queue on top, full width, instead
+   of below the library. A container query on .layout fires at exactly the wrap
+   point; a viewport query would be off by the scrollbar. Desktop only: size
+   containment would pin the phone rail (position: fixed) to .layout. */
+@media (min-width: 761px) {
+  .layout { container-type: inline-size; }
+  @container (max-width: 923.98px) {
+    .queue { order: -1; max-width: none; flex-basis: 100%; }
+  }
+}
 .search { display: flex; align-items: center; gap: 12px; height: 52px; padding: 0 16px; border-radius: 12px; background: var(--surface); border: 1px solid var(--line-2); color: var(--muted); }
 .search:focus-within { border-color: var(--accent); }
 .search input { flex: 1; min-width: 0; background: transparent; border: 0; outline: none; color: var(--text); font-size: 15px; }
@@ -240,8 +253,8 @@ pre.log-text { margin: 0; padding: 0 20px 18px; font: 12px/1.6 var(--mono); colo
 .switch-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
 .switch-row small { display: block; font-size: 13px; color: var(--muted); }
 .tbl { overflow-x: auto; }
-.tbl-inner { min-width: 620px; }
-.tbl-row { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1.4fr) 120px minmax(0, 1fr) 44px; gap: 12px; align-items: center; padding: 10px 0; border-bottom: 1px solid var(--row-line); }
+.tbl-inner { min-width: 780px; }
+.tbl-row { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1.4fr) minmax(0, 1.3fr) 120px minmax(0, 1fr) 44px; gap: 12px; align-items: center; padding: 10px 0; border-bottom: 1px solid var(--row-line); }
 .tbl-row.head { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; border-bottom-color: var(--line); padding: 8px 0; }
 .tag { height: 34px; padding: 0 4px 0 12px; display: inline-flex; align-items: center; gap: 4px; border-radius: 17px; background: var(--accent-soft); color: var(--accent-2); }
 .tag button { width: 26px; height: 26px; border: 0; border-radius: 13px; background: transparent; color: inherit; font-size: 16px; line-height: 1; }

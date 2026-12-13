@@ -39,6 +39,10 @@ import plexapi, plexapi.exceptions
 from plexapi.server import PlexServer
 from plexapi.video import Show
 
+from quality_presets import (
+    pick_best_media, slot_preset, preset_dir as _preset_dir, exceeds_preset, find_cached,
+)
+
 # ── Constants ─────────────────────────────────────────────────────────────────
 
 SUBTITLE_EXTS   = {'.srt', '.vtt', '.ass', '.ssa', '.sub'}
@@ -110,21 +114,6 @@ def sanitize_filename(name: str) -> str:
     name = re.sub(r'^\.+|\.+$', '', name)
     name = name.replace('.', '_')
     return name.strip()
-
-
-def get_item_video_codec(item) -> Optional[str]:
-    """Return the video codec of the lowest-bitrate media version."""
-    try:
-        best = min(
-            item.media,
-            key=lambda m: (
-                m.bitrate or 999_999,
-                m.parts[0].size if m.parts and m.parts[0].size else float('inf'),
-            ),
-        )
-        return getattr(best, 'videoCodec', None)
-    except (IndexError, AttributeError, ValueError):
-        return None
 
 
 def build_relative_path(item, source_ext: str,
@@ -500,9 +489,20 @@ def prune(sync_dir: str, expected: set) -> int:
 
 def link_file(src: str, dst: str) -> bool:
     os.makedirs(os.path.dirname(dst), exist_ok=True)
-    if os.path.exists(dst):
-        return True
     try:
+        if os.path.exists(dst):
+            if os.path.samefile(src, dst):
+                return True
+            # Same name, different file: an optimized copy has replaced the
+            # original (or the other way round). Swap the link atomically.
+            tmp = dst + '.plexsyncer-tmp'
+            if os.path.lexists(tmp):
+                os.remove(tmp)
+            os.link(src, tmp)
+            os.replace(tmp, dst)
+            print(f'  ~ {os.path.basename(dst)} (replaced with '
+                  f'{"optimized copy" if OPTIMIZED_DIR_NAME in src else "original"})')
+            return True
         os.link(src, dst)
         return True
     except OSError as e:
@@ -518,7 +518,13 @@ def sync_slot_dir(sync_dir: str, all_items: dict,
                   server_id: str, server_name: str,
                   sub_languages: Optional[list] = None,
                   sub_forced: bool = False,
-                  optimized_dir: Optional[str] = None) -> None:
+                  optimized_dir: Optional[str] = None,
+                  preset: Optional[dict] = None,
+                  quality_dir: Optional[str] = None) -> None:
+    """optimized_dir: codec-fix copies to use (None when that feature is off).
+    preset / quality_dir: this slot's max quality preset and where its copies
+    live. A slot with a preset prefers its preset copy, then a codec-fix copy
+    if one happens to exist, then the original."""
     os.makedirs(sync_dir, exist_ok=True)
 
     exp_video: dict = {}
@@ -531,16 +537,10 @@ def sync_slot_dir(sync_dir: str, all_items: dict,
 
         # Resolve optimized version here so rel — and therefore all_expected —
         # uses the correct extension (.mp4) before pruning runs.
-        if optimized_dir and os.path.isdir(optimized_dir):
-            opt_file = next(
-                (f for f in os.listdir(optimized_dir)
-                 if f.endswith(f'_{rk}.mp4')
-                 and os.path.getsize(os.path.join(optimized_dir, f)) > 0),
-                None
-            )
-            if opt_file:
-                sp  = os.path.join(optimized_dir, opt_file)
-                ext = 'mp4'
+        opt = find_cached(quality_dir, rk) or find_cached(optimized_dir, rk)
+        if opt:
+            sp  = opt
+            ext = 'mp4'
 
         rel = build_relative_path(item, ext, show_year=show_year)
         if rel in exp_video:
@@ -560,21 +560,27 @@ def sync_slot_dir(sync_dir: str, all_items: dict,
     entries = []
     compat_optimized    = []  # items that used an optimized version
     compat_incompatible = []  # items still incompatible (no optimized version)
+    quality_pending     = 0   # items above the slot's max quality, no preset copy yet
 
     for rel, (item, sp, show_year) in exp_video.items():
         rk    = str(item.ratingKey)
-        codec = get_item_video_codec(item)
+        media = pick_best_media(item)
+        codec = getattr(media, 'videoCodec', None) if media is not None else None
+        is_incompat = bool(codec) and codec.lower() in INCOMPATIBLE_VIDEO_CODECS
 
         # Classify for compat report — sp is already the optimized path if one
         # was found during the first loop above.
-        if optimized_dir and sp.startswith(optimized_dir):
+        in_quality = bool(quality_dir) and sp.startswith(quality_dir + os.sep)
+        if preset and not in_quality and (is_incompat or exceeds_preset(media, preset)):
+            quality_pending += 1
+        if in_quality or OPTIMIZED_DIR_NAME + os.sep in sp:
             compat_optimized.append({
                 'title': getattr(item, 'title', rk),
                 'show':  getattr(item, 'grandparentTitle', None),
                 'codec': codec,
                 'rk':    rk,
             })
-        elif codec and codec.lower() in INCOMPATIBLE_VIDEO_CODECS:
+        elif is_incompat:
             compat_incompatible.append({
                 'title': getattr(item, 'title', rk),
                 'show':  getattr(item, 'grandparentTitle', None),
@@ -611,6 +617,9 @@ def sync_slot_dir(sync_dir: str, all_items: dict,
         print(f'Subs   : {new_s} new, {skip_s} existing, {err_s} errors')
 
     _write_compat_report(sync_dir, compat_optimized, compat_incompatible)
+    if quality_pending:
+        print(f'  [QUALITY] {quality_pending} file(s) not yet optimized to '
+              f'{preset["label"]} — sent at original quality for now.')
     write_manifest(sync_dir, server_id, server_name, entries)
 
 
@@ -692,11 +701,18 @@ def run_slot(slot_name: str) -> None:
     if total == 0:
         print('Nothing to sync. Pruning directory and updating manifest...')
 
-    optimized_dir = os.path.join(sync_root, OPTIMIZED_DIR_NAME) \
-                    if plex_cfg.get('transcode_incompatible', False) else None
+    opt_root      = os.path.join(sync_root, OPTIMIZED_DIR_NAME)
+    preset        = slot_preset(config)
+    # A device with a max quality may fall back to a codec-fix copy while its
+    # own copy is pending, so look there even if codec optimization is off.
+    optimized_dir = opt_root if (plex_cfg.get('transcode_incompatible', False)
+                                 or preset) else None
+    if preset:
+        print(f'Max quality: {preset["label"]}')
     sync_slot_dir(sync_dir, all_items, server_id, server_name,
                   sub_languages=sub_languages, sub_forced=sub_forced,
-                  optimized_dir=optimized_dir)
+                  optimized_dir=optimized_dir, preset=preset,
+                  quality_dir=_preset_dir(opt_root, preset) if preset else None)
     print(f'\nSlot "{slot_name}" complete.')
 
 

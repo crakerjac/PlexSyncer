@@ -38,6 +38,22 @@ function fmtGB(gb) {
   if (gb < 1) return `${Math.round(gb * 1024)} MB`;
   return `${gb.toFixed(1)} GB`;
 }
+const presetLabel = (key) => ((S.app.quality_presets || []).find((p) => p.key === key) || {}).label || '';
+const fmtHours = (secs) => (secs < 5400 ? `${Math.max(1, Math.round(secs / 60))} min` : `${(secs / 3600).toFixed(1)} h`);
+
+// Callout under the queue / on the phone bar: files the device can't play yet,
+// or that are still above the device's max quality.
+function pendingCallout(info, short) {
+  const ls = info.last_sync || {};
+  const incompat = ls.incompatible || 0;
+  const big = ls.quality_pending || 0;
+  if (!incompat && !big) return '';
+  const msg = big
+    ? `${plural(big, 'file')} not yet shrunk to ${esc(presetLabel(info.max_quality) || 'this device\'s max quality')}.`
+    : `${plural(incompat, 'file')} may not play${short ? '' : ' on Android'}.`;
+  return `<div class="callout">${icon('bolt')}<span>${msg} <button data-act="optimize">${short ? 'Optimize' : 'Optimize them'}</button></span></div>`;
+}
+
 function ago(iso) {
   if (!iso) return '';
   const s = (Date.now() - new Date(iso).getTime()) / 1000;
@@ -582,19 +598,18 @@ function renderQueue() {
   } else {
     meter = `<div class="meter-label" style="margin:0"><span>${size != null ? `<b>${fmtGB(size)}</b> in sync folder` : 'Not synced yet'}</span><button class="link-btn" data-act="settings" data-anchor="devices">Set a storage budget</button></div>`;
   }
-  const incompat = info.last_sync && info.last_sync.incompatible;
   const last = info.last_sync ? `Last synced ${ago(info.last_sync.finished)}` : 'Never synced from here';
 
   // Order (desktop): title, storage, actions, then the full list. The list has no scroll
   // area of its own; it grows with the page, so redraws can't reset its scroll position.
   el.innerHTML = `<div class="q-head">
-      <div class="q-title"><h2>${esc(S.slot)} queue</h2>${S.dirty ? '<span class="pill warn">Unsaved changes</span>' : ''}</div>
+      <div class="q-title"><h2>${esc(S.slot)} queue</h2>${S.dirty ? '<span class="pill warn">Unsaved changes</span>' : info.max_quality ? `<button class="pill quality" data-act="settings" data-anchor="devices" title="Max quality for ${esc(S.slot)} — change in Settings">Max ${esc(presetLabel(info.max_quality))}</button>` : ''}</div>
       ${meter}
     </div>
     <div class="q-foot">
       <button class="btn primary big" data-act="sync" ${S.app.running_job ? 'disabled' : ''}>${icon('sync')}Save &amp; sync</button>
       <div class="q-meta"><button class="link-btn" data-act="save" ${S.dirty ? '' : 'disabled'}>Save without syncing</button>${n ? `<button class="link-btn" data-act="clear">Clear queue</button>` : ''}<span>${esc(last)}</span></div>
-      ${incompat ? `<div class="callout">${icon('bolt')}<span>${plural(incompat, 'file')} may not play on Android. <button data-act="optimize">Optimize them</button></span></div>` : ''}
+      ${pendingCallout(info, false)}
     </div>
     <div class="q-body">${n ? group('Shows', 'show', shows) + group('Movies', 'movie', movies) + group('Playlists', 'playlist', pls)
       : '<div class="empty" style="padding:32px 8px"><h3>Queue is empty</h3><p>Tick shows, movies or playlists in the library to add them.</p></div>'}</div>`;
@@ -604,9 +619,8 @@ function renderMobileBar() {
   const el = $('#mobile-bar');
   if (!el) return;
   const info = slotInfo() || {};
-  const incompat = info.last_sync && info.last_sync.incompatible;
   el.innerHTML = `
-    ${incompat ? `<div class="callout">${icon('bolt')}<span>${plural(incompat, 'file')} may not play. <button data-act="optimize">Optimize</button></span></div>` : ''}
+    ${pendingCallout(info, true)}
     <div class="q-meta">${S.dirty ? '<span style="color:#F5C26B">● Unsaved changes</span>' : '<span>All changes saved</span>'}<span>${info.last_sync ? 'Last synced ' + esc(ago(info.last_sync.finished)) : ''}</span></div>
     <button class="btn primary big" data-act="sync" ${S.app.running_job ? 'disabled' : ''}>Save &amp; sync</button>`;
   // the phone letter rail stops just above this bar, whose height varies
@@ -746,7 +760,7 @@ function jobHtml(job, lines) {
   if (running && job.kind.startsWith('optimize') && job.kind !== 'optimize_scan') {
     actions = `<button class="btn" data-act="opt-cancel">${icon('stop')}Stop</button><a class="btn" href="#/">Back (keeps running)</a>`;
   } else if (!running && job.kind === 'optimize_scan') {
-    const enabled = S.app.config.transcode_incompatible;
+    const enabled = optimizeEnabled(job.slot);
     actions = `<a class="btn" href="#/">Cancel</a>
       <button class="btn" data-act="job" data-kind="optimize" data-slot="${slot}" ${enabled && ok ? '' : 'disabled'}>Optimize only</button>
       <button class="btn primary" data-act="job" data-kind="optimize_sync" data-slot="${slot}" ${enabled && ok ? '' : 'disabled'}>Optimize &amp; sync</button>`;
@@ -756,7 +770,8 @@ function jobHtml(job, lines) {
 
   let body = '';
   if (isSync) body += stepsHtml(lines, job.done, s);
-  if (!running && job.kind === 'optimize_scan' && !S.app.config.transcode_incompatible) {
+  if (!running && job.kind === 'optimize_scan' && ok) body += estimateHtml(job.estimate);
+  if (!running && job.kind === 'optimize_scan' && !optimizeEnabled(job.slot)) {
     body += `<div class="banner warn" style="margin:0">${icon('alert')}<div class="grow"><b>Optimization is turned off</b><div class="sub">The check below shows what would be converted. Turn on optimization in Settings to run it.</div></div><a class="btn sm" href="#/settings" data-anchor="optimization">Open settings</a></div>`;
   }
   if (s && job.done) {
@@ -766,7 +781,10 @@ function jobHtml(job, lines) {
       <div class="stat"><span class="n">${s.existing}</span><b>Already there</b><small>Unchanged</small></div>
       <div class="stat"><span class="n">${s.pruned}</span><b>Removed</b><small>Watched or no longer queued</small></div>
       <div class="stat"><span class="n ${s.errors ? 'bad' : ''}">${s.errors}</span><b>Errors</b><small>${s.errors ? 'See the log' : 'All links created'}</small></div></div>`;
-    if (s.incompatible) {
+    if (s.quality_pending) {
+      const preset = presetLabel((S.app.slots.find((x) => x.name === job.slot) || {}).max_quality);
+      body += `<div class="banner warn" style="margin:0">${icon('bolt')}<div class="grow"><b>${plural(s.quality_pending, 'file')} sent at original quality</b><div class="sub">They're above this device's ${esc(preset || 'max quality')} limit. Optimize now, or leave them for the next scheduled run; smaller copies replace them on the next sync.</div></div><button class="btn warn" data-act="job" data-kind="optimize_scan" data-slot="${slot}">Check &amp; optimize</button></div>`;
+    } else if (s.incompatible) {
       body += `<div class="banner warn" style="margin:0">${icon('bolt')}<div class="grow"><b>${plural(s.incompatible, 'file')} may not play on Android</b><div class="sub">Optimizing makes phone-friendly copies. Your originals stay untouched.</div></div><button class="btn warn" data-act="job" data-kind="optimize_scan" data-slot="${slot}">Optimize ${plural(s.incompatible, 'file')}</button></div>`;
     }
     const added = s.added.length
@@ -784,6 +802,25 @@ function jobHtml(job, lines) {
   return `${subbarHtml(`/ ${job.slot} / ${kindName}`)}<div class="page">
     <section class="hero"><div class="hero-l">${iconHtml}<div><h1>${title}</h1><p>${esc(sub)}</p></div></div><div class="actions">${actions}</div></section>
     ${body}</div>`;
+}
+
+// Codec fixes need the global switch; a device with a max quality is opted in on its own.
+function optimizeEnabled(slot) {
+  const info = S.app.slots.find((x) => x.name === slot);
+  return !!(S.app.config.transcode_incompatible || (info && info.max_quality));
+}
+
+// A long batch ties up the optimizer (and blocks other syncs) for hours, so say so.
+const BIG_BATCH_SECS = 2 * 3600;      // estimated conversion time
+const BIG_BATCH_VIDEO = 6 * 3600;     // hours of video, when there's no speed history yet
+function estimateHtml(est) {
+  if (!est || !est.files) return '';
+  const work = est.work_secs;
+  const big = work != null ? work > BIG_BATCH_SECS : est.video_secs > BIG_BATCH_VIDEO;
+  const what = `${plural(est.files, 'file')} · ${fmtHours(est.video_secs)} of video`;
+  const time = work != null ? `about ${fmtHours(work)} to convert` : 'no timing history yet, so this is a guess';
+  if (!big) return `<p class="muted" style="margin:0">${what} · ${time}.</p>`;
+  return `<div class="banner warn" style="margin:0">${icon('alert')}<div class="grow"><b>That's a big batch: ${what}</b><div class="sub">${work != null ? `Expect ${time}. ` : ''}Other syncs wait until it finishes, though you can stop it at any time and finished files are kept. You can also leave it for the next scheduled run. Until then the device gets the originals.</div></div><a class="btn sm" href="#/">Leave it for later</a></div>`;
 }
 
 // ── Optimize status (started elsewhere / after refresh) ──────────────────────
@@ -824,9 +861,11 @@ async function renderSettings() {
   let libs = [];
   try { libs = (await api('GET', '/api/libraries?all=1')).libraries; } catch (_) { /* not connected */ }
   const userOpts = (val) => ['', ...a.home_users].map((u) => `<option value="${esc(u)}" ${u === (val || '') ? 'selected' : ''}>${u ? esc(u) : 'Main account'}</option>`).join('');
+  const qualityOpts = (val) => [{ key: '', label: 'Original' }, ...(a.quality_presets || [])].map((p) => `<option value="${esc(p.key)}" ${p.key === (val || '') ? 'selected' : ''}>${esc(p.label)}</option>`).join('');
   const devRows = a.slots.map((s) => `<div class="tbl-row">
       <b>${esc(s.name)}</b>
       <select class="input" data-slot-user="${esc(s.name)}" aria-label="Browse ${esc(s.name)} as">${userOpts(s.managed_user)}</select>
+      <select class="input" data-slot-quality="${esc(s.name)}" aria-label="Max quality for ${esc(s.name)}">${qualityOpts(s.max_quality)}</select>
       <span class="inline" style="align-items:center"><input class="input" type="number" min="0" step="1" data-slot-budget="${esc(s.name)}" value="${s.budget_gb ?? ''}" placeholder="—" aria-label="Storage budget for ${esc(s.name)} in GB" style="height:40px"><span class="muted">GB</span></span>
       <span class="muted">${s.count ? plural(s.count, 'item') : 'Empty'}${s.size_gb != null ? ' · ' + fmtGB(s.size_gb) : ''}</span>
       <button class="icon-btn flat" data-act="delete-device" data-slot="${esc(s.name)}" aria-label="Delete ${esc(s.name)}">${icon('trash')}</button></div>`).join('');
@@ -850,8 +889,8 @@ async function renderSettings() {
 
       <section class="section" id="devices">
         <div class="section-h"><h2>Devices</h2><button class="btn sm" data-act="add-device">+ Add device</button></div>
-        ${a.slots.length ? `<div class="tbl"><div class="tbl-inner"><div class="tbl-row head"><span>Device</span><span>Browse as</span><span>Budget</span><span>In folder</span><span></span></div>${devRows}</div></div>
-        <p class="hint" style="margin:0">The budget only drives the storage bar in the queue. Nothing is blocked if you go over it.</p>` : '<p class="muted" style="margin:0">No devices yet.</p>'}
+        ${a.slots.length ? `<div class="tbl"><div class="tbl-inner"><div class="tbl-row head"><span>Device</span><span>Browse as</span><span>Max quality</span><span>Budget</span><span>In folder</span><span></span></div>${devRows}</div></div>
+        <p class="hint" style="margin:0">Max quality makes smaller copies of anything above that resolution or bitrate, for older tablets or to save space. Originals are untouched, and files that are already small enough are linked as they are. The budget only drives the storage bar in the queue. Nothing is blocked if you go over it.</p>` : '<p class="muted" style="margin:0">No devices yet.</p>'}
       </section>
 
       <section class="section" id="sync">
@@ -866,7 +905,7 @@ async function renderSettings() {
 
       <section class="section" id="optimization">
         <h2>Optimization</h2>
-        <label class="switch-row"><span>Make phone-friendly copies<small>Converts files with codecs Android can't play (uses plex_optimize.py and VAAPI).</small></span><span class="toggle"><input type="checkbox" data-setting="transcode_incompatible" ${c.transcode_incompatible ? 'checked' : ''}><span></span></span></label>
+        <label class="switch-row"><span>Make phone-friendly copies<small>Converts files with codecs Android can't play (uses plex_optimize.py and VAAPI). Devices with a max quality are always optimized, even when this is off.</small></span><span class="toggle"><input type="checkbox" data-setting="transcode_incompatible" ${c.transcode_incompatible ? 'checked' : ''}><span></span></span></label>
         <div class="grid2">
           <label class="field"><span>VAAPI device</span><input class="input" data-setting="transcode_device" value="${esc(c.transcode_device)}"></label>
           <label class="field"><span>Audio bitrate</span><input class="input" data-setting="transcode_audio_bitrate" value="${esc(c.transcode_audio_bitrate)}"></label>
@@ -1179,9 +1218,11 @@ document.addEventListener('change', async (e) => {
   } else if (t.dataset.lib !== undefined) {
     const hidden = [...document.querySelectorAll('[data-lib]')].filter((x) => !x.checked).map((x) => x.dataset.lib);
     await saveSetting({ hidden_libraries: hidden });
-  } else if (t.dataset.slotUser !== undefined || t.dataset.slotBudget !== undefined) {
-    const name = t.dataset.slotUser ?? t.dataset.slotBudget;
-    const patch = t.dataset.slotUser !== undefined ? { managed_user: t.value } : { budget_gb: t.value === '' ? null : Number(t.value) };
+  } else if (t.dataset.slotUser !== undefined || t.dataset.slotBudget !== undefined || t.dataset.slotQuality !== undefined) {
+    const name = t.dataset.slotUser ?? t.dataset.slotBudget ?? t.dataset.slotQuality;
+    const patch = t.dataset.slotUser !== undefined ? { managed_user: t.value }
+      : t.dataset.slotQuality !== undefined ? { max_quality: t.value }
+      : { budget_gb: t.value === '' ? null : Number(t.value) };
     try {
       await api('PATCH', `/api/slots/${encodeURIComponent(name)}`, patch);
       S.app = await api('GET', '/api/state');

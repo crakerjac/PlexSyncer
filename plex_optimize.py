@@ -16,9 +16,16 @@ automatically uses these optimized versions when linking files to sync slots.
     3. For incompatible items, transcodes to H.264/AAC MP4 using:
          - VAAPI hardware encoding (Intel iGPU) — fast, low CPU
          - libx264 software fallback if VAAPI is unavailable
-    4. Output files are cached in {sync_root}/_optimized/{ratingKey}.mp4.
+    4. Output files are cached in {sync_root}/_optimized/{name}_{ratingKey}.mp4.
        Already-cached files are skipped on subsequent runs.
     5. plex_hardlink_sync.py detects these files and uses them automatically.
+
+── Per-device max quality ────────────────────────────────────────────────────
+    A slot config may set "max_quality" to a preset key from quality_presets.py
+    (e.g. "480p-1500"). For that slot, anything above the preset's resolution
+    or bitrate — and any incompatible codec — is converted to the preset into
+    {sync_root}/_optimized/{preset}/, shared by all slots on the same preset.
+    Setting a preset opts that slot in even if "transcode_incompatible" is off.
 
 ── plex.json settings (all optional) ────────────────────────────────────────
     "transcode_incompatible": true          # master switch (default: false)
@@ -33,13 +40,18 @@ automatically uses these optimized versions when linking files to sync slots.
 
 from __future__ import annotations
 
-import os, re, json, glob, argparse, subprocess, shutil, sys, atexit, signal
+import os, re, json, glob, argparse, subprocess, shutil, sys, atexit, signal, time
 from datetime import datetime, timezone
 from typing import Optional
 
 import plexapi, plexapi.exceptions, requests
 from plexapi.server import PlexServer
 from plexapi.video import Show
+
+from quality_presets import (
+    pick_best_media, slot_preset, preset_dir, exceeds_preset, find_cached,
+    media_height, media_width, video_kbps, QUALITY_PRESETS,
+)
 
 # ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -236,20 +248,6 @@ def get_all_slot_names() -> list:
 # PLEX ITEM COLLECTION
 # ══════════════════════════════════════════════════════════════════════════════
 
-def pick_best_media(item):
-    """Return the lowest-bitrate media version object (not just path)."""
-    try:
-        return min(
-            item.media,
-            key=lambda m: (
-                m.bitrate or 999_999,
-                m.parts[0].size if m.parts and m.parts[0].size else float('inf'),
-            ),
-        )
-    except (IndexError, AttributeError, ValueError):
-        return None
-
-
 def _find_show(plex: PlexServer, title: str) -> Optional[Show]:
     results = plex.library.search(title=title, libtype='show')
     exact   = [r for r in results if r.title.lower() == title.lower()]
@@ -263,8 +261,8 @@ def _find_show(plex: PlexServer, title: str) -> Optional[Show]:
 def collect_items_for_slot(plex: PlexServer, config: dict) -> dict:
     """
     Collect all items for a slot config.
-    Returns {ratingKey: (item, source_path, video_codec)} for items
-    with an incompatible video codec.
+    Returns {ratingKey: (item, source_path, video_codec, media)} for every
+    item in the slot; callers decide which ones need converting.
     """
     selections = config.get('selections', {})
     all_items  = {}
@@ -283,7 +281,7 @@ def collect_items_for_slot(plex: PlexServer, config: dict) -> dict:
                 if media and media.parts:
                     all_items[str(item.ratingKey)] = (
                         item, media.parts[0].file,
-                        getattr(media, 'videoCodec', None)
+                        getattr(media, 'videoCodec', None), media,
                     )
         except Exception:
             pass
@@ -299,7 +297,7 @@ def collect_items_for_slot(plex: PlexServer, config: dict) -> dict:
                 if media and media.parts:
                     all_items[str(item.ratingKey)] = (
                         item, media.parts[0].file,
-                        getattr(media, 'videoCodec', None)
+                        getattr(media, 'videoCodec', None), media,
                     )
         except Exception:
             pass
@@ -337,7 +335,7 @@ def collect_items_for_slot(plex: PlexServer, config: dict) -> dict:
             if media and media.parts:
                 all_items[str(ep.ratingKey)] = (
                     ep, media.parts[0].file,
-                    getattr(media, 'videoCodec', None)
+                    getattr(media, 'videoCodec', None), media,
                 )
 
     return all_items
@@ -492,36 +490,88 @@ def transcode_file(
     vaapi_device: str  = '/dev/dri/renderD128',
     quality: int       = 23,
     audio_bitrate: str = '256k',
+    preset: Optional[dict] = None,
+    media=None,
+    hw_decode: bool = False,
 ) -> bool:
     """
     Transcode src to dst as H.264/AAC MP4.
+
+    Without a preset this is the codec fix: same resolution, constant quality.
+    With a device quality preset (see quality_presets.py) the output is also
+    scaled down to the preset's height and its bitrate is capped.
+
+    Tier 0 (preset + hw_decode only): full VAAPI — hardware decode, scale and
+            encode. Much faster for 1080p/4K H.264/HEVC sources.
     Tier 1: VAAPI encode-only (software decode, hardware encode via Intel iGPU).
+            Old codecs (mpeg4, mpeg2, etc.) always fail hwaccel_output_format
+            vaapi, so they start here.
     Tier 2: libx264 software fallback.
-    Old codecs (mpeg4, mpeg2, etc.) always fail hwaccel_output_format vaapi,
-    so we skip the full VAAPI pipeline and go straight to encode-only.
     """
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     final_dst = dst
     dst = final_dst + '.part'   # only renamed to final_dst on success
     cpu_cores = os.cpu_count() or 4
 
+    if preset:
+        audio_bitrate = f"{preset['audio_kbps']}k"
     common_audio = [
         '-c:a', 'aac', '-b:a', audio_bitrate,
         '-ar', '48000', '-ac', '2',
         '-metadata:s:a:0', 'language=eng',
     ]
 
-    if _vaapi_available(vaapi_device):
+    # Scaling and rate control for a device preset. Never scale up.
+    src_h = media_height(media) if media is not None else None
+    src_w = media_width(media) if media is not None else None
+    target_h = preset['height'] if preset and src_h and src_h > preset['height'] else None
+    if preset:
+        vk = video_kbps(preset)
+        vaapi_rate = ['-rc_mode', 'VBR', '-b:v', f'{int(vk * 0.85)}k',
+                      '-maxrate', f'{vk}k', '-bufsize', f'{vk * 2}k']
+        x264_rate  = ['-crf', str(quality), '-maxrate', f'{vk}k', '-bufsize', f'{vk * 2}k']
+        print(f"    Target: {preset['label']}"
+              + (f'  ({src_h}p → {target_h}p)' if target_h else ''), flush=True)
+    else:
+        vaapi_rate = ['-global_quality', str(quality)]
+        x264_rate  = ['-crf', str(quality)]
+    sw_scale = [f'scale=-2:{target_h}'] if target_h else []
+
+    vaapi_ok = _vaapi_available(vaapi_device)
+
+    if vaapi_ok and preset and hw_decode and (src_w or not target_h):
+        print('    Encoding via VAAPI (hardware decode + scale)...', flush=True)
+        if target_h:
+            target_w = max(2, round(src_w * target_h / src_h / 2) * 2)
+            vf = f'scale_vaapi=w={target_w}:h={target_h}:format=nv12'
+        else:
+            vf = 'scale_vaapi=format=nv12'
+        cmd0 = [
+            'ffmpeg', '-y',
+            '-hwaccel', 'vaapi', '-hwaccel_device', vaapi_device,
+            '-hwaccel_output_format', 'vaapi',
+            '-i', src,
+            '-movflags', '+faststart',
+            '-vf', vf,
+            '-c:v', 'h264_vaapi',
+        ] + vaapi_rate + common_audio + ['-f', 'mp4', dst]
+        if _run_ffmpeg(cmd0, dst):
+            os.replace(dst, final_dst)
+            return True
+        if _cancel_requested():
+            return False
+        print('    Hardware decode failed — retrying with software decode...', flush=True)
+
+    if vaapi_ok:
         print('    Encoding via VAAPI (encode-only)...', flush=True)
         cmd1 = [
             'ffmpeg', '-y',
             '-i', src,
             '-movflags', '+faststart',
-            '-vf', 'format=nv12,hwupload',
+            '-vf', ','.join(sw_scale + ['format=nv12', 'hwupload']),
             '-vaapi_device', vaapi_device,
             '-c:v', 'h264_vaapi',
-            '-global_quality', str(quality),
-        ] + common_audio + ['-f', 'mp4', dst]
+        ] + vaapi_rate + common_audio + ['-f', 'mp4', dst]
         if _run_ffmpeg(cmd1, dst):
             os.replace(dst, final_dst)
             return True
@@ -533,8 +583,9 @@ def transcode_file(
         'ffmpeg', '-y',
         '-i', src,
         '-movflags', '+faststart',
+    ] + (['-vf', sw_scale[0]] if sw_scale else []) + [
         '-c:v', 'libx264',
-        '-crf', str(quality),
+    ] + x264_rate + [
         '-preset', 'fast',
         '-threads', str(cpu_cores),
     ] + common_audio + ['-f', 'mp4', dst]
@@ -544,15 +595,72 @@ def transcode_file(
     return False
 
 
+# ── Speed history: lets a dry run estimate how long the real run will take ──
+
+def _speed_path(sync_root: str) -> str:
+    return os.path.join(sync_root, OPTIMIZED_DIR_NAME, '.speed.json')
+
+
+def load_speeds(sync_root: str) -> dict:
+    try:
+        with open(_speed_path(sync_root), encoding='utf-8') as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def record_speed(sync_root: str, kind: str, video_secs: float, wall_secs: float) -> None:
+    """Keep a rolling average of 'seconds of video per second of work' per kind
+    ('codec' or a preset key)."""
+    if video_secs <= 0 or wall_secs <= 0:
+        return
+    speeds = load_speeds(sync_root)
+    ratio = video_secs / wall_secs
+    old = speeds.get(kind)
+    speeds[kind] = round(ratio if old is None else old * 0.7 + ratio * 0.3, 3)
+    try:
+        os.makedirs(os.path.dirname(_speed_path(sync_root)), exist_ok=True)
+        with open(_speed_path(sync_root), 'w', encoding='utf-8') as f:
+            json.dump(speeds, f)
+    except OSError:
+        pass
+
+
+def _duration_secs(item, media) -> float:
+    ms = getattr(media, 'duration', None) or getattr(item, 'duration', None) or 0
+    try:
+        return int(ms) / 1000
+    except (TypeError, ValueError):
+        return 0.0
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # CORE OPTIMIZE
 # ══════════════════════════════════════════════════════════════════════════════
 
+def _source_desc(codec, media) -> str:
+    """'hevc 1080p 8.2 Mbps' — what the source file is, for the log."""
+    bits = [codec or '?']
+    h = media_height(media) if media is not None else None
+    if h:
+        bits.append(f'{h}p')
+    br = getattr(media, 'bitrate', None) if media is not None else None
+    if br:
+        bits.append(f'{int(br) / 1000:.1f} Mbps')
+    return ' '.join(bits)
+
+
 def optimize_slot(slot_name: str, plex: PlexServer, plex_cfg: dict,
                   dry_run: bool = False,
-                  sync_root: str = '') -> dict:
+                  sync_root: str = '',
+                  config: Optional[dict] = None,
+                  all_items: Optional[dict] = None) -> dict:
     """
-    Scan a slot's items and transcode any with incompatible codecs.
+    Scan a slot's items and transcode the ones this slot needs converted:
+      - incompatible codecs (when "transcode_incompatible" is on, or always on
+        a device with a max quality preset), and
+      - anything above the device's max quality preset, if it has one.
+    Codec-only copies go in _optimized/; preset copies in _optimized/<preset>/.
     Returns summary dict with counts.
     """
     sync_root    = plex_cfg.get('sync_root', '')
@@ -560,13 +668,19 @@ def optimize_slot(slot_name: str, plex: PlexServer, plex_cfg: dict,
     vaapi_device  = plex_cfg.get('transcode_device', '/dev/dri/renderD128')
     quality       = int(plex_cfg.get('transcode_quality', 23))
     audio_bitrate = plex_cfg.get('transcode_audio_bitrate', '256k')
+    codec_fix_on  = bool(plex_cfg.get('transcode_incompatible', False))
 
-    config = load_slot_config(slot_name)
+    if config is None:
+        config = load_slot_config(slot_name)
     if config is None:
         return {'error': f'Config not found for slot {slot_name}'}
+    preset = slot_preset(config)
+    if preset:
+        print(f'  Max quality: {preset["label"]}')
 
-    print(f'\nCollecting items for slot "{slot_name}"...')
-    all_items = collect_items_for_slot(plex, config)
+    if all_items is None:
+        print(f'\nCollecting items for slot "{slot_name}"...')
+        all_items = collect_items_for_slot(plex, config)
     print(f'  {len(all_items)} total items')
 
     compatible   = []
@@ -574,39 +688,43 @@ def optimize_slot(slot_name: str, plex: PlexServer, plex_cfg: dict,
     already_done = []
     transcoded   = []
     failed       = []
+    skipped      = []   # incompatible, but codec optimization is off
+    targets      = []   # (dir, rk) for every item routed to a cache dir
 
-    for rk, (item, src_path, codec) in all_items.items():
+    for rk, (item, src_path, codec, media) in all_items.items():
         codec_lower = (codec or '').lower()
         title       = getattr(item, 'title', rk)
         show_title  = getattr(item, 'grandparentTitle', None)
         label       = f'[{show_title}] {title}' if show_title else title
-
-        if codec_lower not in INCOMPATIBLE_VIDEO_CODECS:
-            compatible.append({'rk': rk, 'title': label, 'codec': codec})
+        is_incompat = codec_lower in INCOMPATIBLE_VIDEO_CODECS
+        # A dry run reports codec fixes even while they're switched off.
+        target_dir  = target_dir_for(optimized_dir, preset, codec, media,
+                                     codec_fix_on or dry_run)
+        if target_dir is None:
+            if is_incompat:
+                skipped.append({'rk': rk, 'title': label, 'codec': codec})
+                print(f'  – Skipped (codec optimization is off): {label}  [{codec}]')
+            else:
+                compatible.append({'rk': rk, 'title': label, 'codec': codec})
             continue
+        kind = 'codec' if target_dir == optimized_dir else preset['key']
 
-        # Incompatible codec — find existing file by ratingKey suffix
-        existing = None
-        if os.path.isdir(optimized_dir):
-            existing = next(
-                (f for f in os.listdir(optimized_dir)
-                 if f.endswith(f'_{rk}.mp4')
-                 and os.path.getsize(os.path.join(optimized_dir, f)) > 0),
-                None
-            )
-        opt_path = os.path.join(optimized_dir,
-                                existing or _opt_filename(item, rk))
+        targets.append((target_dir, rk))
+        desc  = _source_desc(codec, media)
+        entry = {'rk': rk, 'title': label, 'codec': codec, 'kind': kind,
+                 'secs': _duration_secs(item, media)}
 
+        existing = find_cached(target_dir, rk)
         if existing:
-            already_done.append({'rk': rk, 'title': label, 'codec': codec})
+            already_done.append(entry)
             print(f'  ✓ Already optimized: {label}')
             continue
 
-        incompatible.append({'rk': rk, 'title': label, 'codec': codec,
-                              'src': src_path})
+        opt_path = os.path.join(target_dir, _opt_filename(item, rk))
+        incompatible.append(dict(entry, src=src_path))
 
         if dry_run:
-            print(f'  ⚠ Would transcode: {label}  [{codec}]')
+            print(f'  ⚠ Would transcode: {label}  [{desc}]')
             continue
 
         # Once cancelled, keep walking the list WITHOUT transcoding. This lets
@@ -617,11 +735,11 @@ def optimize_slot(slot_name: str, plex: PlexServer, plex_cfg: dict,
             if _check_cancel():
                 if not _was_cancelled:
                     print('\n[CANCELLED] Cancel requested — stopping.')
-                print(f'  ↷ Not optimized (canceled): {label}  [{codec}]')
+                print(f'  ↷ Not optimized (canceled): {label}  [{desc}]')
                 continue
 
         # Transcode
-        print(f'  ⚡ Transcoding: {label}  [{codec}]')
+        print(f'  ⚡ Transcoding: {label}  [{desc}]')
         src_size = os.path.getsize(src_path) / 1024 / 1024 if os.path.exists(src_path) else 0
         print(f'    Source: {os.path.basename(src_path)}  ({src_size:.1f} MB)')
 
@@ -634,14 +752,18 @@ def optimize_slot(slot_name: str, plex: PlexServer, plex_cfg: dict,
                 updated=datetime.now(timezone.utc).isoformat(),
             )
 
-        os.makedirs(optimized_dir, exist_ok=True)
-        ok = transcode_file(src_path, opt_path, vaapi_device, quality, audio_bitrate)
+        os.makedirs(target_dir, exist_ok=True)
+        t0 = time.monotonic()
+        ok = transcode_file(src_path, opt_path, vaapi_device, quality, audio_bitrate,
+                            preset=preset if kind != 'codec' else None, media=media,
+                            hw_decode=not is_incompat)
         if ok:
-            transcoded.append({'rk': rk, 'title': label, 'codec': codec})
+            transcoded.append(entry)
+            record_speed(sync_root, kind, entry['secs'], time.monotonic() - t0)
         elif _check_cancel():
             pass    # killed by Stop — neither transcoded nor failed
         else:
-            failed.append({'rk': rk, 'title': label, 'codec': codec})
+            failed.append(entry)
 
     return {
         'slot':        slot_name,
@@ -650,12 +772,39 @@ def optimize_slot(slot_name: str, plex: PlexServer, plex_cfg: dict,
         'already':     already_done,
         'transcoded':  transcoded,
         'failed':      failed,
+        'skipped':     skipped,
+        'targets':     targets,
         'would_do':    incompatible if dry_run else [],
         'cancelled':   [] if dry_run else [
             i for i in incompatible
             if i['rk'] not in {t['rk'] for t in transcoded + failed}
         ] if _CANCELLED else [],
     }
+
+
+def print_estimate(results: list, sync_root: str) -> None:
+    """Machine-readable line the web UI uses to warn about long runs:
+        [ESTIMATE] files=12 video_secs=15840 work_secs=3960
+    work_secs is omitted until we have timed at least one real conversion."""
+    todo = [i for r in results for i in r.get('would_do', [])]
+    if not todo:
+        return
+    speeds = load_speeds(sync_root)
+    video = sum(i['secs'] for i in todo)
+    work, known = 0.0, True
+    for i in todo:
+        ratio = speeds.get(i['kind'])
+        if not ratio:
+            known = False
+            break
+        work += i['secs'] / ratio
+    hours = video / 3600
+    line = f'[ESTIMATE] files={len(todo)} video_secs={int(video)}'
+    if known:
+        line += f' work_secs={int(work)}'
+    print(f'\n{line}')
+    print(f'  {len(todo)} file(s), {hours:.1f} h of video'
+          + (f' — about {work / 3600:.1f} h to convert at past speeds' if known else ''))
 
 
 def print_summary(results: list, dry_run: bool) -> None:
@@ -704,44 +853,88 @@ def print_summary(results: list, dry_run: bool) -> None:
 # CACHE CLEANUP
 # ══════════════════════════════════════════════════════════════════════════════
 
-def cleanup_cache(sync_root: str, active_keys: set, dry_run: bool = False) -> int:
+def target_dir_for(optimized_dir: str, preset: Optional[dict], codec,
+                   media, codec_fix_on: bool) -> Optional[str]:
+    """Which cache dir an item belongs in for a slot, or None if it needs no copy.
+    Must match the routing in optimize_slot()."""
+    is_incompat = (codec or '').lower() in INCOMPATIBLE_VIDEO_CODECS
+    if preset and (is_incompat or exceeds_preset(media, preset)):
+        return preset_dir(optimized_dir, preset)
+    if is_incompat and codec_fix_on:
+        return optimized_dir
+    return None
+
+
+def cache_dirs(sync_root: str) -> list:
+    """The codec cache dir plus every preset dir that exists."""
+    root = os.path.join(sync_root, OPTIMIZED_DIR_NAME)
+    dirs = [root]
+    for key in QUALITY_PRESETS:
+        d = os.path.join(root, key)
+        if os.path.isdir(d):
+            dirs.append(d)
+    return dirs
+
+
+def cleanup_cache(directory: str, active_keys: set, dry_run: bool = False) -> int:
     """
-    Remove optimized files whose ratingKey is no longer in any slot.
+    Remove optimized files in one cache dir whose ratingKey no slot needs there.
     Parses rk from filename suffix: 'Show S01E02_293000.mp4' → '293000'.
     Returns number of files removed (or that would be removed in dry-run).
     """
-    optimized_dir = os.path.join(sync_root, OPTIMIZED_DIR_NAME)
-    if not os.path.isdir(optimized_dir):
+    if not os.path.isdir(directory):
         return 0
 
+    rel = os.path.basename(directory) + '/' if os.path.basename(directory) != OPTIMIZED_DIR_NAME else ''
     removed = 0
-    for fname in os.listdir(optimized_dir):
+    for fname in os.listdir(directory):
         if not fname.endswith('.mp4'):
             continue
-        # Parse ratingKey from suffix
-        stem  = fname[:-4]  # strip .mp4
-        parts = stem.rsplit('_', 1)
-        if len(parts) != 2 or not parts[1].isdigit():
+        rk = _rk_from_opt_filename(fname)
+        if rk is None:
             continue  # unknown format, leave it alone
-        rk = parts[1]
         if rk in active_keys:
             continue
-        fpath = os.path.join(optimized_dir, fname)
+        fpath = os.path.join(directory, fname)
         if dry_run:
-            print(f'  🗑 Would delete stale: {fname}')
+            print(f'  🗑 Would delete stale: {rel}{fname}')
+            removed += 1
         else:
             try:
                 os.remove(fpath)
-                print(f'  🗑 Deleted stale: {fname}')
+                print(f'  🗑 Deleted stale: {rel}{fname}')
                 removed += 1
             except Exception as e:
-                print(f'  [WARNING] Could not delete {fname}: {e}')
+                print(f'  [WARNING] Could not delete {rel}{fname}: {e}')
+    if not dry_run and rel and not os.listdir(directory):
+        try:
+            os.rmdir(directory)   # preset no device uses any more
+        except OSError:
+            pass
     return removed
 
 
 # ══════════════════════════════════════════════════════════════════════════════
 # ENTRY POINT
 # ══════════════════════════════════════════════════════════════════════════════
+
+def _chain_sync(args) -> None:
+    print(f'\n{"=" * 60}')
+    print('  Chaining into plex_hardlink_sync.py...')
+    print(f'{"=" * 60}', flush=True)
+    sync_cmd = [sys.executable, SYNC_WORKER]
+    if args.slot:
+        sync_cmd += ['--slot', args.slot]
+    else:
+        sync_cmd += ['--all-slots']
+    # The flock(1) wrapper's lock stays held while we wait.
+    _sp = subprocess.Popen(sync_cmd, cwd=os.path.dirname(__file__),
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           text=True, bufsize=1)
+    for _line in _sp.stdout:
+        print(_line, end='')
+    _sp.wait()
+
 
 def main() -> None:
     p = argparse.ArgumentParser(
@@ -768,12 +961,22 @@ def main() -> None:
         sys.exit(1)
 
 
-    # Gate real transcoding behind the config flag.
+    slot_names = [args.slot] if args.slot else get_all_slot_names()
+    slot_cfgs  = {n: load_slot_config(n) for n in get_all_slot_names()}
+    if args.slot and args.slot not in slot_cfgs:
+        slot_cfgs[args.slot] = load_slot_config(args.slot)
+    codec_fix_on = bool(plex_cfg.get('transcode_incompatible', False))
+
+    # Gate real transcoding: on if codec optimization is enabled, or if any
+    # slot in this run has a max quality preset (that is its own opt-in).
     # dry-run always works so users can see what would happen before enabling.
-    if not args.dry_run and not plex_cfg.get('transcode_incompatible', False):
+    any_preset = any(slot_preset(slot_cfgs.get(n) or {}) for n in slot_names)
+    if not args.dry_run and not codec_fix_on and not any_preset:
         print('[INFO] Transcoding is not enabled.')
-        print('       Go to Settings → Sync Settings and enable "Codec Optimization",')
-        print('       then click Save Settings before running Optimize & Sync.\n')
+        print('       Turn on "Make phone-friendly copies" in Settings → Optimization,')
+        print('       or set a max quality for a device in Settings → Devices.\n')
+        if args.sync:
+            _chain_sync(args)
         sys.exit(0)
 
     if not shutil.which('ffmpeg'):
@@ -781,18 +984,25 @@ def main() -> None:
         sys.exit(1)
 
     host, token = load_plex_credentials({})
-    plex        = connect(host, token)
+    admin       = connect(host, token)
 
-    managed_user = plex_cfg.get('managed_user', '').strip()
-    if managed_user:
-        print(f'Switching to managed user "{managed_user}"...', end='', flush=True)
-        try:
-            plex = plex.switchUser(managed_user)
-            print(' [DONE]')
-        except Exception as e:
-            print(f' [FAILED: {e}] — continuing as admin')
+    # Each slot browses as its own managed user (same rule as the sync worker),
+    # so "next unwatched" here matches what the sync will actually link.
+    _users: dict = {}
+    def plex_for(cfg: Optional[dict]) -> PlexServer:
+        user = ((cfg or {}).get('managed_user', '') or plex_cfg.get('managed_user', '')).strip()
+        if not user:
+            return admin
+        if user not in _users:
+            print(f'Switching to managed user "{user}"...', end='', flush=True)
+            try:
+                _users[user] = admin.switchUser(user)
+                print(' [DONE]')
+            except Exception as e:
+                print(f' [FAILED: {e}] — continuing as admin')
+                _users[user] = admin
+        return _users[user]
 
-    slot_names = [args.slot] if args.slot else get_all_slot_names()
     if not slot_names:
         print('No slot configs found.')
         sys.exit(0)
@@ -811,9 +1021,8 @@ def main() -> None:
         global _CANCEL_PATH
         _CANCEL_PATH = cancel_path
         # Remove partial encodes left by a crash/reboot/kill
-        _odir = os.path.join(sync_root, OPTIMIZED_DIR_NAME)
-        if os.path.isdir(_odir):
-            for _f in os.listdir(_odir):
+        for _odir in cache_dirs(sync_root):
+            for _f in os.listdir(_odir) if os.path.isdir(_odir) else []:
                 if _f.endswith('.mp4.part'):
                     try:
                         os.remove(os.path.join(_odir, _f))
@@ -854,50 +1063,48 @@ def main() -> None:
         atexit.register(_mark_interrupted)
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
 
-    results     = []
-    active_keys = set()  # all ratingKeys seen across ALL slots (for cleanup)
+    results = []
+    active: dict = {}   # cache dir -> ratingKeys some slot needs there
 
     # When running a single slot, still collect items from all other slots
     # so cleanup doesn't incorrectly mark their optimized files as stale.
-    all_slot_names = get_all_slot_names()
-    if set(slot_names) != set(all_slot_names):
-        for other_slot in all_slot_names:
-            if other_slot in slot_names:
-                continue
-            other_cfg = load_slot_config(other_slot)
-            if other_cfg:
-                other_items = collect_items_for_slot(plex, other_cfg)
-                active_keys.update(other_items.keys())
+    optimized_dir = os.path.join(sync_root, OPTIMIZED_DIR_NAME)
+    for other_slot, other_cfg in slot_cfgs.items():
+        if other_slot in slot_names or not other_cfg:
+            continue
+        other_items = collect_items_for_slot(plex_for(other_cfg), other_cfg)
+        other_preset = slot_preset(other_cfg)
+        for rk, (_item, _src, codec, media) in other_items.items():
+            d = target_dir_for(optimized_dir, other_preset, codec, media, codec_fix_on)
+            if d:
+                active.setdefault(d, set()).add(rk)
 
     for slot_name in slot_names:
         print(f'\n{"=" * 60}')
         print(f'  Slot : {slot_name}')
         print(f'{"=" * 60}')
-        r = optimize_slot(slot_name, plex, plex_cfg, dry_run=args.dry_run,
-                          sync_root=sync_root)
+        cfg = slot_cfgs.get(slot_name)
+        r = optimize_slot(slot_name, plex_for(cfg) if cfg else admin, plex_cfg,
+                          dry_run=args.dry_run, sync_root=sync_root, config=cfg)
         results.append(r)
-        # Accumulate all rks seen (compatible + incompatible + already done)
-        for key in ('compatible', 'already', 'transcoded', 'failed', 'would_do'):
-            for item in r.get(key, []):
-                active_keys.add(item['rk'])
+        for d, rk in r.get('targets', []):
+            active.setdefault(d, set()).add(rk)
 
     print_summary(results, dry_run=args.dry_run)
+    if args.dry_run:
+        print_estimate(results, sync_root)
 
     # Cleanup stale cache entries
     print(f'\n{"=" * 60}')
     print('  Cache Cleanup')
     print(f'{"=" * 60}')
-    n_removed = cleanup_cache(sync_root, active_keys, dry_run=args.dry_run)
-    if n_removed == 0 and not args.dry_run:
+    n_removed = 0
+    for d in cache_dirs(sync_root):
+        if d == optimized_dir and not codec_fix_on and not active.get(d):
+            continue   # codec optimization off: leave its old copies alone
+        n_removed += cleanup_cache(d, active.get(d, set()), dry_run=args.dry_run)
+    if n_removed == 0:
         print('  No stale files.')
-    elif args.dry_run:
-        stale_count = sum(
-            1 for f in os.listdir(os.path.join(sync_root, OPTIMIZED_DIR_NAME))
-            if f.endswith('.mp4') and f[:-4].rsplit('_', 1)[-1].isdigit()
-            and f[:-4].rsplit('_', 1)[-1] not in active_keys
-        ) if os.path.isdir(os.path.join(sync_root, OPTIMIZED_DIR_NAME)) else 0
-        if stale_count == 0:
-            print('  No stale files.')
 
     print(f'\nOptimized files cache: {os.path.join(sync_root, OPTIMIZED_DIR_NAME)}/')
 
@@ -922,21 +1129,7 @@ def main() -> None:
     if args.sync and not args.dry_run and _CANCELLED:
         print('\n[CANCELLED] Skipping sync.')
     elif args.sync and not args.dry_run:
-        print(f'\n{"=" * 60}')
-        print('  Chaining into plex_hardlink_sync.py...')
-        print(f'{"=" * 60}')
-        sync_cmd = [sys.executable, SYNC_WORKER]
-        if args.slot:
-            sync_cmd += ['--slot', args.slot]
-        else:
-            sync_cmd += ['--all-slots']
-        # Pass the open lock fd so sync inherits it — keeps the lock held.
-        _sp = subprocess.Popen(sync_cmd, cwd=os.path.dirname(__file__),
-                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                               text=True, bufsize=1)
-        for _line in _sp.stdout:
-            print(_line, end='')
-        _sp.wait()
+        _chain_sync(args)
 
     # Restore stdout from Tee
     if not args.dry_run and isinstance(sys.stdout, Tee):

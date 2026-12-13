@@ -30,6 +30,8 @@ from typing import Optional
 
 from flask import Flask, abort, jsonify, request, send_from_directory
 
+from quality_presets import QUALITY_PRESETS
+
 VERSION     = 'v2.0.0'
 SCRIPT_DIR  = os.path.dirname(os.path.abspath(__file__))
 CONFIGS_DIR = os.path.join(SCRIPT_DIR, 'configs')
@@ -425,11 +427,14 @@ RE_PRUNED   = re.compile(r'\[removed (\d+)\]')
 RE_ADDED    = re.compile(r'^\s+\+ (.+?) \(([\d.]+) MB\)\s*$')
 RE_COMPAT   = re.compile(r'\[COMPAT\] (\d+) incompatible')
 RE_MANIFEST = re.compile(r'^Manifest written: (\d+) item')
+RE_QUALITY  = re.compile(r'\[QUALITY\] (\d+) file')
+RE_ESTIMATE = re.compile(r'^\[ESTIMATE\] (.*)$')
 
 
 def parse_sync_output(lines: list) -> dict:
     s = {'new': 0, 'existing': 0, 'errors': 0, 'subs_new': 0, 'pruned': 0,
-         'manifest_items': None, 'incompatible': 0, 'added': [], 'added_mb': 0.0,
+         'manifest_items': None, 'incompatible': 0, 'quality_pending': 0,
+         'added': [], 'added_mb': 0.0,
          'warnings': []}
     for line in lines:
         if m := RE_VIDEOS.match(line):
@@ -445,9 +450,24 @@ def parse_sync_output(lines: list) -> dict:
             s['pruned'] = int(m.group(1))
         if m := RE_COMPAT.search(line):
             s['incompatible'] = int(m.group(1))
+        if m := RE_QUALITY.search(line):
+            s['quality_pending'] = int(m.group(1))
         if '[WARNING]' in line or '[ERROR]' in line:
             s['warnings'].append(line.strip())
     return s
+
+
+def parse_estimate(lines: list) -> Optional[dict]:
+    """The optimizer's dry-run '[ESTIMATE] files=3 video_secs=4000 work_secs=900'."""
+    for line in reversed(lines):
+        if m := RE_ESTIMATE.match(line.strip()):
+            out = {}
+            for part in m.group(1).split():
+                k, _, v = part.partition('=')
+                if v.isdigit():
+                    out[k] = int(v)
+            return out
+    return None
 
 
 def _state_path(slot: str) -> str:
@@ -468,6 +488,7 @@ class Job:
         self.lines, self.rc, self.proc = [], None, None
         self.started, self.finished = time.time(), None
         self.summary = None
+        self.estimate = None
 
     @property
     def done(self) -> bool:
@@ -486,6 +507,8 @@ class Job:
             self.rc = -1
         self.finished = time.time()
         _size_cache.clear()
+        if self.kind == 'optimize_scan':
+            self.estimate = parse_estimate(self.lines)
         if self.kind in ('sync', 'optimize_sync'):
             self.summary = parse_sync_output(self.lines)
             if self.rc == 0:
@@ -500,7 +523,7 @@ class Job:
                 'done': self.done, 'rc': self.rc, 'started': self.started,
                 'seconds': round((self.finished or time.time()) - self.started, 1),
                 'total_lines': len(self.lines), 'lines': self.lines[since:],
-                'summary': self.summary}
+                'summary': self.summary, 'estimate': self.estimate}
 
 
 def _with_flock(cmd: list) -> list:
@@ -559,9 +582,11 @@ def _slot_summary(slot: str) -> dict:
         'name': slot,
         'managed_user': cfg.get('managed_user', ''),
         'budget_gb': cfg.get('storage_budget_gb'),
+        'max_quality': cfg.get('max_quality') if cfg.get('max_quality') in QUALITY_PRESETS else '',
         'count': len(sel['movies']) + len(sel['shows']) + len(sel['playlists']),
         'size_gb': slot_dir_size_gb(slot),
-        'last_sync': {k: last.get(k) for k in ('finished', 'incompatible', 'manifest_items')}
+        'last_sync': {k: last.get(k) for k in ('finished', 'incompatible', 'quality_pending',
+                                               'manifest_items')}
                      if last else None,
     }
 
@@ -580,6 +605,7 @@ def api_state():
         'slots': [_slot_summary(s) for s in list_slots()],
         'home_users': _home_users(),
         'sync_modes': [{'label': l, 'cfg': c} for l, c in SYNC_MODES],
+        'quality_presets': [{'key': k, 'label': p['label']} for k, p in QUALITY_PRESETS.items()],
         'optimize_status': read_optimize_status(),
         'running_job': running,
         'locked': is_locked(),
@@ -676,6 +702,14 @@ def api_slot_meta(slot):
     cfg = load_slot_config(slot)
     if 'managed_user' in body:
         cfg['managed_user'] = (body['managed_user'] or '').strip()
+    if 'max_quality' in body:
+        q = body['max_quality'] or ''
+        if q and q not in QUALITY_PRESETS:
+            abort(400, 'Unknown quality preset')
+        if q:
+            cfg['max_quality'] = q
+        else:
+            cfg.pop('max_quality', None)
     if 'budget_gb' in body:
         b = body['budget_gb']
         if b in (None, '', 0):
