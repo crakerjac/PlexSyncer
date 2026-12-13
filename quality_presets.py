@@ -17,6 +17,7 @@ from typing import Optional
 # Bitrates are the total (video + audio) in kbps, the way Plex labels its own
 # optimize presets. Order is the order the UI lists them.
 QUALITY_PRESETS = {
+    '720p-3000': {'label': '720p · 3 Mbps',     'height': 720, 'kbps': 3000, 'audio_kbps': 128},
     '720p-2000': {'label': '720p · 2 Mbps',     'height': 720, 'kbps': 2000, 'audio_kbps': 128},
     '480p-1500': {'label': '480p · 1.5 Mbps',   'height': 480, 'kbps': 1500, 'audio_kbps': 128},
     '360p-720':  {'label': '360p · 720 kbps',   'height': 360, 'kbps': 720,  'audio_kbps': 96},

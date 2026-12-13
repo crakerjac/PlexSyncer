@@ -32,7 +32,7 @@ from flask import Flask, abort, jsonify, request, send_from_directory
 
 from quality_presets import QUALITY_PRESETS
 
-VERSION     = 'v2.0.0'
+VERSION     = 'v2.1.0'
 SCRIPT_DIR  = os.path.dirname(os.path.abspath(__file__))
 CONFIGS_DIR = os.path.join(SCRIPT_DIR, 'configs')
 STATE_DIR   = os.path.join(CONFIGS_DIR, '_state')   # UI-only state (last sync summaries)
