@@ -32,6 +32,8 @@ automatically uses these optimized versions when linking files to sync slots.
     "transcode_device":  "/dev/dri/renderD128"  # VAAPI device node
     "transcode_quality": 23                 # global_quality / CRF (0-51, lower=better)
     "transcode_audio_bitrate": "256k"       # AAC audio bitrate
+    "transcode_env": ""                     # extra env for ffmpeg only, e.g.
+                                            # "LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu"
 
 ── Requirements ──────────────────────────────────────────────────────────────
     ffmpeg (with h264_vaapi support)  — already present on MediaBox
@@ -50,7 +52,7 @@ from plexapi.video import Show
 
 from quality_presets import (
     pick_best_media, slot_preset, preset_dir, exceeds_preset, find_cached,
-    media_height, video_kbps, QUALITY_PRESETS,
+    media_height, media_width, video_kbps, parse_ffmpeg_env, QUALITY_PRESETS,
 )
 
 # ── Constants ─────────────────────────────────────────────────────────────────
@@ -345,13 +347,27 @@ def collect_items_for_slot(plex: PlexServer, config: dict) -> dict:
 # FFMPEG TRANSCODE
 # ══════════════════════════════════════════════════════════════════════════════
 
+_FFMPEG_ENV: Optional[dict] = None   # os.environ + "transcode_env"; None = inherit
+
+
+def set_ffmpeg_env(spec: Optional[str]) -> None:
+    """Apply the "transcode_env" setting to every ffmpeg this process starts.
+    Lets one host point ffmpeg at a working VAAPI driver without changing the
+    system (e.g. a stale /usr/local/lib/libigdgmm.so.12 that stops iHD loading)."""
+    global _FFMPEG_ENV
+    extra = parse_ffmpeg_env(spec)
+    _FFMPEG_ENV = {**os.environ, **extra} if extra else None
+    if extra:
+        print('ffmpeg environment: ' + ' '.join(f'{k}={v}' for k, v in extra.items()))
+
+
 def _vaapi_available(device: str) -> bool:
     """Quick check: does the VAAPI device node exist and is ffmpeg built with h264_vaapi?"""
     if not os.path.exists(device):
         return False
     result = subprocess.run(
         ['ffmpeg', '-hide_banner', '-encoders'],
-        capture_output=True, text=True
+        capture_output=True, text=True, env=_FFMPEG_ENV
     )
     return 'h264_vaapi' in result.stdout
 
@@ -469,7 +485,8 @@ def _run_ffmpeg(cmd: list, dst: str) -> bool:
         with tempfile.TemporaryFile(mode='w+', encoding='utf-8',
                                     errors='replace') as out:
             global _FFMPEG_PROC, _FFMPEG_DST
-            proc = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT)
+            proc = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT,
+                                    env=_FFMPEG_ENV)
             _FFMPEG_PROC, _FFMPEG_DST = proc, dst
             cancelled = False
             while True:
@@ -531,13 +548,13 @@ def transcode_file(
     With a device quality preset (see quality_presets.py) the output is also
     scaled down to the preset's height and its bitrate is capped.
 
-    Tier 0 (preset + hw_decode, no resize needed): hardware decode and encode
-            on the GPU — the same pipeline as a KMTTG VAAPI profile. Runs with
-            -xerror so any problem stops it at once and the next tier starts,
-            instead of grinding through the whole file first.
-            Resizing never runs on the GPU: scale_vaapi fails with "Cannot
-            allocate memory" on the i965 driver (seen on Coffee Lake), so
-            files that need scaling start at Tier 1.
+    Tier 0 (preset + hw_decode): decode, scale and encode all on the GPU.
+            scale_vaapi gets extra_hw_frames=32: its default output pool is
+            so small that a single duplicated frame (common at the end of a
+            file) exhausts it and ffmpeg fails with "Cannot allocate memory"
+            after converting the whole file. Runs with -xerror so any problem
+            stops it at once and the next tier starts. About 2x faster than
+            Tier 1 on 4K HEVC, at a fraction of the CPU.
     Tier 1: VAAPI encode-only (software decode, hardware encode via Intel iGPU).
             Old codecs (mpeg4, mpeg2, etc.) always fail hwaccel_output_format
             vaapi, so they start here.
@@ -573,14 +590,21 @@ def transcode_file(
 
     vaapi_ok = _vaapi_available(vaapi_device)
 
-    if vaapi_ok and preset and hw_decode and not target_h:
-        print('    Encoding via VAAPI (hardware decode + encode)...', flush=True)
+    if vaapi_ok and preset and hw_decode:
+        print('    Encoding via VAAPI (hardware decode + scale + encode)...', flush=True)
+        # format=nv12 also turns 10-bit HEVC into 8-bit for the H.264 encoder.
+        vpp = 'scale_vaapi=format=nv12:extra_hw_frames=32'
+        if target_h:
+            src_w = media_width(media) if media is not None else None
+            target_w = max(2, round(src_w * target_h / src_h / 2) * 2) if src_w else -2
+            vpp = f'scale_vaapi=w={target_w}:h={target_h}:format=nv12:extra_hw_frames=32'
         cmd0 = [
             'ffmpeg', '-y', '-xerror',
             '-hwaccel', 'vaapi', '-hwaccel_device', vaapi_device,
             '-hwaccel_output_format', 'vaapi',
             '-i', src,
             '-movflags', '+faststart',
+            '-vf', vpp,
             '-c:v', 'h264_vaapi',
         ] + vaapi_rate + common_audio + ['-f', 'mp4', dst]
         if _run_ffmpeg(cmd0, dst):
@@ -1010,6 +1034,11 @@ def main() -> None:
     if not shutil.which('ffmpeg'):
         print('[ERROR] ffmpeg not found. Install with: sudo apt install ffmpeg')
         sys.exit(1)
+
+    try:
+        set_ffmpeg_env(plex_cfg.get('transcode_env', ''))
+    except ValueError as e:
+        print(f'[WARNING] Ignoring transcode_env setting: {e}')
 
     host, token = load_plex_credentials({})
     admin       = connect(host, token)

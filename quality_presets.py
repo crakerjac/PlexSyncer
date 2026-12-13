@@ -99,6 +99,22 @@ def exceeds_preset(media, preset: Optional[dict]) -> bool:
     return br > preset['kbps'] * BITRATE_SLACK
 
 
+def parse_ffmpeg_env(spec: Optional[str]) -> dict:
+    """Parse the "transcode_env" setting: space-separated KEY=VALUE pairs
+    (shell-style quoting allowed) added to ffmpeg's environment only, e.g.
+        LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu LIBVA_DRIVER_NAME=iHD
+    Raises ValueError on anything that isn't KEY=VALUE."""
+    import re
+    import shlex
+    env = {}
+    for tok in shlex.split(spec or ''):
+        key, sep, val = tok.partition('=')
+        if not sep or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', key):
+            raise ValueError(f'"{tok}" is not KEY=VALUE')
+        env[key] = val
+    return env
+
+
 def find_cached(directory: Optional[str], rk: str) -> Optional[str]:
     """Path of a finished converted copy for ratingKey rk in directory, if any."""
     if not directory or not os.path.isdir(directory):

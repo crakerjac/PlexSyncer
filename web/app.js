@@ -911,6 +911,7 @@ async function renderSettings() {
           <label class="field"><span>Audio bitrate</span><input class="input" data-setting="transcode_audio_bitrate" value="${esc(c.transcode_audio_bitrate)}"></label>
           <label class="field"><span>Quality (0–51, lower is better)</span><input class="input" type="number" min="0" max="51" data-setting="transcode_quality" value="${esc(c.transcode_quality)}"></label>
         </div>
+        <label class="field"><span>ffmpeg environment (advanced)</span><input class="input" data-setting="transcode_env" value="${esc(c.transcode_env || '')}" placeholder="e.g. LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu" autocomplete="off" spellcheck="false" style="font-family:var(--mono)"><span class="hint">Extra KEY=VALUE settings for PlexSyncer's ffmpeg only. Use this to point it at a working VAAPI driver without changing the system. Leave empty if hardware encoding already works.</span></label>
       </section>
 
       <section class="section" id="libraries">

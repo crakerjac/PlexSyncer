@@ -88,26 +88,69 @@ def test_transcode_command_scales_and_caps(tmp_path, monkeypatch):
     monkeypatch.setattr(po, '_run_ffmpeg', lambda cmd, dst: cmds.append(cmd) or False)
     monkeypatch.setattr(po, '_cancel_requested', lambda: False)
     j = ' '.join
-    # needs scaling: never on the GPU (scale_vaapi fails on i965) -> starts at tier 1
+    vf = lambda c: c[c.index('-vf') + 1]
+    # needs scaling: all-GPU first, with the bigger scaler pool, failing fast
     po.transcode_file('/src/in.mkv', str(tmp_path / 'o.mp4'), preset=P480,
-                      media=_media(1080, 8000, width=1920), hw_decode=True)
-    enc_only, x264 = (j(c) for c in cmds)
-    assert 'scale_vaapi' not in enc_only + x264
-    assert 'scale=-2:480,format=nv12,hwupload' in enc_only and '-maxrate 1372k' in enc_only
-    assert '-b:a 128k' in enc_only
-    assert 'scale=-2:480' in x264 and '-crf 23 -maxrate 1372k' in x264
+                      media=_media(796, 8000, width=1920), hw_decode=True)
+    full, enc_only, x264 = cmds
+    assert j(full).startswith('ffmpeg -y -xerror -hwaccel vaapi')
+    assert vf(full) == 'scale_vaapi=w=1158:h=480:format=nv12:extra_hw_frames=32'
+    assert '-maxrate 1372k' in j(full) and '-b:a 128k' in j(full)
+    assert vf(enc_only) == 'scale=-2:480,format=nv12,hwupload' and '-xerror' not in enc_only
+    assert vf(x264) == 'scale=-2:480' and '-crf 23 -maxrate 1372k' in j(x264)
     cmds.clear()
-    # right size, too high a bitrate: GPU decode + encode, fail fast, no filters
+    # right size, too high a bitrate: GPU path still converts to 8-bit nv12, no resize
     po.transcode_file('/src/in.mkv', str(tmp_path / 'o.mp4'), preset=P480,
                       media=_media(480, 6000), hw_decode=True)
-    full = cmds[0]
-    assert len(cmds) == 3 and '-xerror' in full and '-vf' not in full
-    assert j(full).startswith('ffmpeg -y -xerror -hwaccel vaapi') and '-maxrate 1372k' in j(full)
+    assert len(cmds) == 3 and vf(cmds[0]) == 'scale_vaapi=format=nv12:extra_hw_frames=32'
+    cmds.clear()
+    # old codec (hw_decode=False): skips the GPU-decode tier
+    po.transcode_file('/src/in.avi', str(tmp_path / 'o.mp4'), preset=P480,
+                      media=_media(576, 1200, codec='mpeg4'), hw_decode=False)
+    assert len(cmds) == 2 and 'scale_vaapi' not in j(cmds[0])
     cmds.clear()
     # codec fix: no scaling, constant quality, global audio bitrate
     po.transcode_file('/src/in.avi', str(tmp_path / 'o.mp4'), media=_media(480, 1200, codec='mpeg4'))
-    assert len(cmds) == 2 and cmds[0][cmds[0].index('-vf') + 1] == 'format=nv12,hwupload'
+    assert len(cmds) == 2 and vf(cmds[0]) == 'format=nv12,hwupload'
     assert '-global_quality 23' in j(cmds[0]) and '-b:a 256k' in j(cmds[0])
+
+
+def test_ffmpeg_env(monkeypatch):
+    import plex_optimize as po
+    assert qp.parse_ffmpeg_env('') == {}
+    assert qp.parse_ffmpeg_env('LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu  LIBVA_DRIVER_NAME=iHD') == {
+        'LD_LIBRARY_PATH': '/usr/lib/x86_64-linux-gnu', 'LIBVA_DRIVER_NAME': 'iHD'}
+    assert qp.parse_ffmpeg_env('A="x y"') == {'A': 'x y'}
+    for bad in ('nope', '1A=b', '=b', 'rm -rf'):
+        with pytest.raises(ValueError):
+            qp.parse_ffmpeg_env(bad)
+    seen = {}
+    class P:
+        returncode = 0
+        def __init__(self, cmd, **kw):
+            seen.update(kw)
+            open(cmd[-1], 'w').write('x')
+        def wait(self, timeout=None):
+            return 0
+    monkeypatch.setattr(po.subprocess, 'Popen', P)
+    po.set_ffmpeg_env('LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu')
+    try:
+        import tempfile, os
+        dst = os.path.join(tempfile.mkdtemp(), 'o.mp4')
+        assert po._run_ffmpeg(['ffmpeg', dst], dst)
+        assert seen['env']['LD_LIBRARY_PATH'] == '/usr/lib/x86_64-linux-gnu'
+        assert seen['env']['PATH'] == os.environ['PATH']          # rest of env kept
+    finally:
+        po.set_ffmpeg_env('')
+    assert po._FFMPEG_ENV is None
+
+
+def test_web_ffmpeg_env_setting(client):
+    c, configs = client
+    assert c.put('/api/settings', json={'transcode_env': 'rm -rf'}).status_code == 400
+    r = c.put('/api/settings', json={'transcode_env': 'LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu'})
+    assert r.status_code == 200 and r.get_json()['transcode_env'] == 'LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu'
+    assert json.loads((configs / 'plex.json').read_text())['transcode_env'].startswith('LD_LIBRARY_PATH=')
 
 
 def test_ffmpeg_failure_report(tmp_path, monkeypatch, capsys):

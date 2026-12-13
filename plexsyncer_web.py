@@ -30,9 +30,9 @@ from typing import Optional
 
 from flask import Flask, abort, jsonify, request, send_from_directory
 
-from quality_presets import QUALITY_PRESETS
+from quality_presets import QUALITY_PRESETS, parse_ffmpeg_env
 
-VERSION     = 'v2.1.1'
+VERSION     = 'v2.2.0'
 SCRIPT_DIR  = os.path.dirname(os.path.abspath(__file__))
 CONFIGS_DIR = os.path.join(SCRIPT_DIR, 'configs')
 STATE_DIR   = os.path.join(CONFIGS_DIR, '_state')   # UI-only state (last sync summaries)
@@ -82,6 +82,7 @@ PLEX_DEFAULTS = {
     'transcode_device':        '/dev/dri/renderD128',
     'transcode_quality':       23,
     'transcode_audio_bitrate': '256k',
+    'transcode_env':           '',
 }
 
 
@@ -740,6 +741,7 @@ SETTINGS_FIELDS = {
     'subtitle_languages': list, 'subtitle_forced_only': bool,
     'hidden_libraries': list, 'transcode_incompatible': bool,
     'transcode_device': str, 'transcode_quality': int, 'transcode_audio_bitrate': str,
+    'transcode_env': str,
 }
 
 
@@ -765,6 +767,11 @@ def api_settings():
                 abort(400, 'Quality must be between 0 and 51')
         elif typ is list:
             val = [str(v).strip() for v in (val or []) if str(v).strip()]
+        if key == 'transcode_env':
+            try:
+                parse_ffmpeg_env(val)
+            except ValueError as e:
+                abort(400, f'ffmpeg environment: {e}')
         if key in ('host', 'managed_user') and cfg.get(key) != val:
             reconnect = True
         cfg[key] = val
