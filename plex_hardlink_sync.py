@@ -40,7 +40,8 @@ from plexapi.server import PlexServer
 from plexapi.video import Show
 
 from quality_presets import (
-    pick_best_media, slot_preset, preset_dir as _preset_dir, exceeds_preset, find_cached,
+    pick_best_media, slot_preset, preset_dir as _preset_dir, find_cached,
+    plan_preset, load_skips, media_file,
 )
 
 # ── Constants ─────────────────────────────────────────────────────────────────
@@ -523,9 +524,11 @@ def sync_slot_dir(sync_dir: str, all_items: dict,
                   quality_dir: Optional[str] = None) -> None:
     """optimized_dir: codec-fix copies to use (None when that feature is off).
     preset / quality_dir: this slot's max quality preset and where its copies
-    live. A slot with a preset prefers its preset copy, then a codec-fix copy
-    if one happens to exist, then the original."""
+    live. A slot with a preset prefers its preset copy, then the smallest
+    version Plex has that fits the preset, then a codec-fix copy if one
+    happens to exist, then the original."""
     os.makedirs(sync_dir, exist_ok=True)
+    skips = load_skips(quality_dir) if preset else {}
 
     exp_video: dict = {}
     exp_subs:  dict = {}
@@ -535,9 +538,26 @@ def sync_slot_dir(sync_dir: str, all_items: dict,
         show_year     = tup[3] if len(tup) > 3 else None
         orig_sp       = sp   # always use original path for subtitle discovery
 
-        # Resolve optimized version here so rel — and therefore all_expected —
-        # uses the correct extension (.mp4) before pruning runs.
-        opt = find_cached(quality_dir, rk) or find_cached(optimized_dir, rk)
+        # Resolve the file to send here so rel — and therefore all_expected —
+        # uses the correct extension before pruning runs.
+        media = pick_best_media(item)
+        codec = getattr(media, 'videoCodec', None) if media is not None else None
+        pending = False
+        opt = None
+        if preset:
+            # A copy we made wins; else the smallest version Plex has that fits
+            # (original or Plex-optimized); else the original for now.
+            action, what = plan_preset(item, preset, quality_dir, skips)
+            if action == 'cached':
+                opt = what
+            elif action in ('fits', 'skipped') and what is not None and media_file(what):
+                sp    = media_file(what)
+                ext   = os.path.splitext(sp)[1].lstrip('.') or ext
+                codec = getattr(what, 'videoCodec', None)
+            else:
+                pending = True
+        if opt is None:
+            opt = find_cached(optimized_dir, rk)
         if opt:
             sp  = opt
             ext = 'mp4'
@@ -546,7 +566,7 @@ def sync_slot_dir(sync_dir: str, all_items: dict,
         if rel in exp_video:
             print(f'  [WARNING] Collision "{rel}" -- keeping first.')
             continue
-        exp_video[rel] = (item, sp, show_year)
+        exp_video[rel] = (item, sp, show_year, codec, pending)
         for sub_src, suffix in find_subtitle_sidecars(orig_sp, sub_languages, sub_forced):
             exp_subs[build_subtitle_dest(rel, suffix)] = sub_src
 
@@ -562,16 +582,14 @@ def sync_slot_dir(sync_dir: str, all_items: dict,
     compat_incompatible = []  # items still incompatible (no optimized version)
     quality_pending     = 0   # items above the slot's max quality, no preset copy yet
 
-    for rel, (item, sp, show_year) in exp_video.items():
+    for rel, (item, sp, show_year, codec, pending) in exp_video.items():
         rk    = str(item.ratingKey)
-        media = pick_best_media(item)
-        codec = getattr(media, 'videoCodec', None) if media is not None else None
         is_incompat = bool(codec) and codec.lower() in INCOMPATIBLE_VIDEO_CODECS
 
         # Classify for compat report — sp is already the optimized path if one
         # was found during the first loop above.
         in_quality = bool(quality_dir) and sp.startswith(quality_dir + os.sep)
-        if preset and not in_quality and (is_incompat or exceeds_preset(media, preset)):
+        if pending and not in_quality:
             quality_pending += 1
         if in_quality or OPTIMIZED_DIR_NAME + os.sep in sp:
             compat_optimized.append({

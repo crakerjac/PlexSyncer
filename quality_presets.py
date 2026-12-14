@@ -85,18 +85,164 @@ def media_width(media) -> Optional[int]:
         return None
 
 
-def exceeds_preset(media, preset: Optional[dict]) -> bool:
-    """True if this media version is bigger than the preset allows."""
-    if not preset or media is None:
-        return False
-    h = media_height(media)
-    if h and h > preset['height'] * HEIGHT_SLACK:
-        return True
+# Video codecs Android can't direct-play reliably; shared by the optimizer and sync.
+INCOMPATIBLE_VIDEO_CODECS = {
+    'mpeg4', 'msmpeg4v3', 'msmpeg4v2', 'msmpeg4v1', 'mpeg2video', 'mpeg1video',
+    'wmv3', 'wmv2', 'wmv1', 'vc1', 'theora', 'rv40', 'rv30', 'flv1', 'vp6f',
+    'indeo5', 'cinepak', 'mjpeg', 'prores', 'dnxhd', 'huffyuv',
+}
+
+# A file one resolution step above the preset (1080p on a 720p preset, 720p on
+# 480p) still plays fine on an old tablet, so resolution alone only forces a
+# re-encode past that: 4K on a 720p preset, 1080p on 480p.
+RESOLUTION_STEP = 1.5
+
+# When we do re-encode, aim no higher than this share of the source's bitrate,
+# so a 2 Mbps 4K file never comes back as a 3 Mbps 720p file.
+SOURCE_BITRATE_SHARE = 0.7
+
+# A new copy must be at least this much smaller than the smallest version
+# Plex already has, or it's thrown away and the smaller file is used.
+MIN_SAVING = 0.10
+
+SKIP_FILE = '.not_smaller.json'
+
+
+def is_incompatible(codec) -> bool:
+    return bool(codec) and str(codec).lower() in INCOMPATIBLE_VIDEO_CODECS
+
+
+def media_bitrate(media) -> int:
     try:
-        br = int(getattr(media, 'bitrate', 0) or 0)
+        return int(getattr(media, 'bitrate', 0) or 0)
     except (TypeError, ValueError):
-        br = 0
-    return br > preset['kbps'] * BITRATE_SLACK
+        return 0
+
+
+def media_size(media) -> float:
+    try:
+        size = media.parts[0].size
+        return float(size) if size else float('inf')
+    except (IndexError, AttributeError, TypeError):
+        return float('inf')
+
+
+def media_file(media) -> Optional[str]:
+    try:
+        return media.parts[0].file or None
+    except (IndexError, AttributeError, TypeError):
+        return None
+
+
+def is_plex_optimized(media) -> bool:
+    """A Plex "Optimize" copy (proxyType 42), not an original file."""
+    return bool(getattr(media, 'proxyType', None) or getattr(media, 'target', None))
+
+
+def fits_preset(media, preset: Optional[dict]) -> bool:
+    """True if this version can go to a device on this preset as it is."""
+    if not preset or media is None:
+        return True
+    if is_incompatible(getattr(media, 'videoCodec', None)):
+        return False
+    if media_bitrate(media) > preset['kbps'] * BITRATE_SLACK:
+        return False
+    max_h = preset['height'] * RESOLUTION_STEP * HEIGHT_SLACK
+    max_w = preset['height'] * 16 / 9 * RESOLUTION_STEP * HEIGHT_SLACK
+    h, w = media_height(media), media_width(media)
+    return not ((h and h > max_h) or (w and w > max_w))
+
+
+def exceeds_preset(media, preset: Optional[dict]) -> bool:
+    """True if this one version is too big for the preset."""
+    return bool(preset) and media is not None and not fits_preset(media, preset)
+
+
+def _versions(item) -> list:
+    try:
+        return [m for m in item.media if media_file(m)]
+    except (AttributeError, TypeError):
+        return []
+
+
+def smallest_media(item):
+    vs = _versions(item)
+    return min(vs, key=lambda m: (media_size(m), media_bitrate(m) or 999_999)) if vs else None
+
+
+def smallest_fitting(item, preset: dict):
+    """Smallest version Plex already has (original or Plex-optimized) that fits."""
+    fits = [m for m in _versions(item) if fits_preset(m, preset)]
+    return min(fits, key=lambda m: (media_size(m), media_bitrate(m) or 999_999)) if fits else None
+
+
+def pick_source_media(item, preset: dict):
+    """The version to re-encode from: an original, never a Plex transcode
+    (unless that's all there is). The lightest one still at least the preset's
+    height, else the tallest."""
+    vs = _versions(item)
+    originals = [m for m in vs if not is_plex_optimized(m)] or vs
+    if not originals:
+        return None
+    tall = [m for m in originals if (media_height(m) or 0) >= preset['height']]
+    if tall:
+        return min(tall, key=lambda m: (media_bitrate(m) or 999_999, media_size(m)))
+    return max(originals, key=lambda m: (media_height(m) or 0, media_bitrate(m)))
+
+
+def target_video_kbps(preset: dict, source_media) -> int:
+    """Video bitrate ceiling for a re-encode: the preset's, or a share of the
+    source's bitrate when that's lower."""
+    vk = video_kbps(preset)
+    br = media_bitrate(source_media) if source_media is not None else 0
+    return min(vk, max(200, int(br * SOURCE_BITRATE_SHARE))) if br else vk
+
+
+def load_skips(directory: Optional[str]) -> dict:
+    """ratingKey -> {"src_size": bytes} for items whose re-encode came out no
+    smaller than what Plex already had. Retried if the source file changes."""
+    import json
+    if not directory:
+        return {}
+    try:
+        with open(os.path.join(directory, SKIP_FILE)) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def add_skip(directory: str, rk: str, src_size, out_size, smallest_size) -> None:
+    import json
+    data = load_skips(directory)
+    data[str(rk)] = {'src_size': src_size, 'out_size': out_size, 'smallest': smallest_size}
+    os.makedirs(directory, exist_ok=True)
+    tmp = os.path.join(directory, SKIP_FILE + '.tmp')
+    with open(tmp, 'w') as f:
+        json.dump(data, f, indent=1)
+    os.replace(tmp, os.path.join(directory, SKIP_FILE))
+
+
+def plan_preset(item, preset: dict, quality_dir: Optional[str],
+                skips: Optional[dict] = None) -> tuple:
+    """What a device on this preset gets for one item:
+      ('cached',    path)   a copy we already made: always kept, never redone
+      ('fits',      media)  an existing version that fits: link it as is
+      ('skipped',   media)  re-encoding didn't save space: link the smallest
+      ('transcode', media)  make a copy from this source version
+    """
+    rk = str(getattr(item, 'ratingKey', ''))
+    cached = find_cached(quality_dir, rk)
+    if cached:
+        return 'cached', cached
+    fit = smallest_fitting(item, preset)
+    if fit is not None:
+        return 'fits', fit
+    src = pick_source_media(item, preset)
+    skip = (skips or {}).get(rk)
+    if skip and src is not None and skip.get('src_size') == media_size(src):
+        return 'skipped', smallest_media(item)
+    return 'transcode', src
 
 
 def parse_ffmpeg_env(spec: Optional[str]) -> dict:

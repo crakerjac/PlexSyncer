@@ -29,33 +29,88 @@ def _movie(rk, title, media):
 P480 = qp.get_preset('480p-1500')
 
 
+def _ver(w, h, kbps, size, codec='h264', path=None, plex=False):
+    """One version of an item, Plex-optimized (proxyType 42) or original."""
+    part = types.SimpleNamespace(file=path or f'/src/{w}x{h}_{kbps}.mp4', size=size)
+    return types.SimpleNamespace(height=h, width=w, bitrate=kbps, videoCodec=codec,
+                                 videoResolution=str(h), parts=[part], duration=1_320_000,
+                                 proxyType=42 if plex else None, target='TopNotFamily-3Mbps' if plex else None)
+
+
+def _item(rk, title, *versions):
+    return types.SimpleNamespace(TYPE='movie', ratingKey=rk, title=title, year=2020,
+                                 media=list(versions), duration=1_320_000)
+
+
+P720 = qp.get_preset('720p-3000')
+GB = 1_000_000_000
+
+
 def test_exceeds_preset():
     assert qp.exceeds_preset(_media(1080, 8000), P480)            # too tall and too fat
     assert qp.exceeds_preset(_media(480, 4000), P480)             # right size, too fat
     assert not qp.exceeds_preset(_media(480, 1600), P480)         # within the slack
-    assert not qp.exceeds_preset(_media(486, 1200), P480)         # 486-line rip is fine
-    assert qp.exceeds_preset(_media(576, 1200), P480)             # PAL DVD gets scaled
+    assert not qp.exceeds_preset(_media(576, 1200), P480)         # a little over: left alone
+    assert not qp.exceeds_preset(_media(720, 1200), P480)         # one step up: left alone
+    assert qp.exceeds_preset(_media(1080, 1200), P480)            # two steps up: scaled
+    assert qp.exceeds_preset(_media(480, 1200, codec='mpeg4'), P480)   # can't play: converted
     assert not qp.exceeds_preset(_media(1080, 8000), None)        # Original = never
-    m = _media(None, 900); m.height = None; m.videoResolution = '720'
+    m = _media(None, 900); m.height = None; m.width = None; m.videoResolution = '1080'
     assert qp.exceeds_preset(m, P480)                             # falls back to videoResolution
+    # 720p · 3 Mbps: 1080p at 2-3 Mbps is fine as is, 4K isn't, nor is a fat 1080p
+    assert not qp.exceeds_preset(_ver(1920, 798, 2637, 1), P720)
+    assert not qp.exceeds_preset(_ver(1920, 1040, 1994, 1), P720)
+    assert qp.exceeds_preset(_ver(3840, 1600, 2000, 1), P720)
+    assert qp.exceeds_preset(_ver(1920, 780, 5000, 1), P720)
     assert qp.get_preset('bogus') is None and qp.get_preset('') is None
+
+
+def test_plan_uses_every_version(tmp_path):
+    qdir = str(tmp_path / '720p-3000')
+    # The Odyssey: the original already fits and is smaller than Plex's copy
+    orig = _ver(1920, 798, 2637, 1.70 * GB)
+    plexv = _ver(1280, 532, 3224, 2.08 * GB, plex=True)
+    assert qp.plan_preset(_item(1, 'Odyssey', orig, plexv), P720, qdir) == ('fits', orig)
+    # 4K original, Plex made a 720p copy that fits: use Plex's copy
+    uhd = _ver(3840, 2160, 15000, 20 * GB)
+    p720 = _ver(1280, 720, 3100, 2.5 * GB, plex=True)
+    assert qp.plan_preset(_item(2, 'UHD', uhd, p720), P720, qdir) == ('fits', p720)
+    # Nothing fits: re-encode from the original, never from Plex's transcode
+    p1080 = _ver(1920, 1080, 8000, 6 * GB, plex=True)
+    assert qp.plan_preset(_item(3, 'UHD2', p1080, uhd), P720, qdir) == ('transcode', uhd)
+    # Two originals: the lighter one that's still tall enough
+    hd = _ver(1920, 1080, 9000, 7 * GB)
+    assert qp.plan_preset(_item(4, 'Both', uhd, hd), P720, qdir) == ('transcode', hd)
+    # A copy we already made always wins, even when a version would fit now
+    os.makedirs(qdir)
+    open(os.path.join(qdir, 'Odyssey_1.mp4'), 'w').write('done last night')
+    assert qp.plan_preset(_item(1, 'Odyssey', orig, plexv), P720, qdir)[0] == 'cached'
+    # Never aim above the source
+    assert qp.target_video_kbps(P720, _ver(3840, 1600, 2000, 1)) == 1400
+    assert qp.target_video_kbps(P720, uhd) == 3000 - 128
 
 
 def test_optimizer_routing_and_cleanup(tmp_path):
     import plex_optimize as po
     root = str(tmp_path / '_optimized')
     big, small, divx = _media(1080, 8000), _media(480, 1200), _media(480, 1200, codec='mpeg4')
+    t = lambda m, codec, preset, fix: po.target_dir_for(root, preset, codec, m, fix, item=_item(5, 'X', m))
     # capped slot: big files and bad codecs go to the preset dir
-    assert po.target_dir_for(root, P480, 'h264', big, False) == os.path.join(root, '480p-1500')
-    assert po.target_dir_for(root, P480, 'mpeg4', divx, False) == os.path.join(root, '480p-1500')
-    assert po.target_dir_for(root, P480, 'h264', small, False) is None
+    assert t(big, 'h264', P480, False) == os.path.join(root, '480p-1500')
+    assert t(divx, 'mpeg4', P480, False) == os.path.join(root, '480p-1500')
+    assert t(small, 'h264', P480, False) is None
     # uncapped slot: only codec fixes, and only when that feature is on
-    assert po.target_dir_for(root, None, 'h264', big, True) is None
-    assert po.target_dir_for(root, None, 'mpeg4', divx, True) == root
-    assert po.target_dir_for(root, None, 'mpeg4', divx, False) is None
+    assert t(big, 'h264', None, True) is None
+    assert t(divx, 'mpeg4', None, True) == root
+    assert t(divx, 'mpeg4', None, False) is None
+    # a copy made before the rules changed stays in use, so cleanup keeps it
+    os.makedirs(os.path.join(root, '480p-1500'))
+    open(os.path.join(root, '480p-1500', 'X_5.mp4'), 'w').write('x')
+    assert t(small, 'h264', P480, False) == os.path.join(root, '480p-1500')
 
     pdir = tmp_path / '_optimized' / '480p-1500'
-    pdir.mkdir(parents=True)
+    pdir.mkdir(parents=True, exist_ok=True)
+    (pdir / 'X_5.mp4').unlink()
     for name in ('Bluey S01E01_100.mp4', 'Bluey S01E02_101.mp4', 'notes.txt'):
         (pdir / name).write_text('x')
     assert po.cleanup_cache(str(pdir), {'100'}, dry_run=True) == 1
@@ -103,6 +158,12 @@ def test_transcode_command_scales_and_caps(tmp_path, monkeypatch):
     po.transcode_file('/src/in.mkv', str(tmp_path / 'o.mp4'), preset=P480,
                       media=_media(480, 6000), hw_decode=True)
     assert len(cmds) == 3 and vf(cmds[0]) == 'scale_vaapi=format=nv12:extra_hw_frames=32'
+    cmds.clear()
+    # a source-limited ceiling replaces the preset's
+    po.transcode_file('/src/in.mkv', str(tmp_path / 'o.mp4'), preset=P720,
+                      media=_ver(3840, 1600, 2000, 1), hw_decode=True, target_kbps=1400)
+    assert '-b:v 1190k -maxrate 1400k -bufsize 2800k' in j(cmds[0])
+    assert vf(cmds[0]) == 'scale_vaapi=w=1728:h=720:format=nv12:extra_hw_frames=32'
     cmds.clear()
     # old codec (hw_decode=False): skips the GPU-decode tier
     po.transcode_file('/src/in.avi', str(tmp_path / 'o.mp4'), preset=P480,
@@ -244,3 +305,52 @@ def test_optimize_slot_numbers_files_x_of_y(tmp_path, monkeypatch, capsys):
         ['⚡ [1/3]', '⚡ [2/3]', '⚡ [3/3]']
     progress = [(s['current_index'], s['total']) for s in statuses if 'current_index' in s]
     assert progress == [(1, 3), (2, 3), (3, 3)]
+
+
+def test_not_smaller_copy_is_dropped_and_remembered(tmp_path, monkeypatch, capsys):
+    """A re-encode that isn't 10% smaller than what Plex has is thrown away,
+    remembered, and the device gets the smaller file. Not retried next run."""
+    import plex_optimize as po
+    import plex_hardlink_sync as hs
+    uhd_file = tmp_path / 'uhd.mkv'; uhd_file.write_text('4k')
+    uhd = _ver(3840, 2160, 3000, 1000, path=str(uhd_file))
+    item = _item(8, 'Tiny4K', uhd)
+    items = {'8': (item, str(uhd_file), 'h264', uhd)}
+    monkeypatch.setattr(po, 'record_speed', lambda *a, **k: None)
+    monkeypatch.setattr(po, 'write_status', lambda *a, **k: None)
+    seen = {}
+
+    def fake_transcode(src, dst, *a, **k):
+        seen.update(k, src=src)
+        open(dst, 'w').write('x' * 950)        # only 5% smaller
+        return True
+    monkeypatch.setattr(po, 'transcode_file', fake_transcode)
+    cfg = {'sync_root': str(tmp_path)}
+    r = po.optimize_slot('Tab', None, cfg, sync_root=str(tmp_path),
+                         config={'max_quality': '720p-3000'}, all_items=items)
+    qdir = tmp_path / '_optimized' / '720p-3000'
+    assert [i['rk'] for i in r['not_smaller']] == ['8'] and not r['transcoded']
+    assert seen['src'] == str(uhd_file) and seen['target_kbps'] == 2100
+    assert not list(qdir.glob('*.mp4')) and 'Not worth it' in capsys.readouterr().out
+    # next run: not redone
+    r = po.optimize_slot('Tab', None, cfg, dry_run=True, sync_root=str(tmp_path),
+                         config={'max_quality': '720p-3000'}, all_items=items)
+    assert not r['would_do'] and [i['rk'] for i in r['compatible']] == ['8']
+    # sync links the original and doesn't call it pending
+    hs.sync_slot_dir(str(tmp_path / 'Tab'), {'8': (item, str(uhd_file), 'mkv')}, 'sid', 'NAS',
+                     optimized_dir=str(tmp_path / '_optimized'), preset=P720, quality_dir=str(qdir))
+    assert '[QUALITY]' not in capsys.readouterr().out
+
+
+def test_sync_links_fitting_plex_version(tmp_path, capsys):
+    import plex_hardlink_sync as hs
+    src = tmp_path / 'media'; src.mkdir()
+    big = src / 'UHD.mkv'; big.write_text('4k')
+    small = src / 'UHD-plex.mp4'; small.write_text('720')
+    item = _item(9, 'UHD', _ver(3840, 2160, 15000, 20 * GB, path=str(big)),
+                 _ver(1280, 720, 3100, 2.5 * GB, path=str(small), plex=True))
+    qdir = tmp_path / '_optimized' / '720p-3000'
+    hs.sync_slot_dir(str(tmp_path / 'Tab'), {'9': (item, str(big), 'mkv')}, 'sid', 'NAS',
+                     optimized_dir=str(tmp_path / '_optimized'), preset=P720, quality_dir=str(qdir))
+    dst = tmp_path / 'Tab' / 'Movies' / 'UHD (2020)' / 'UHD (2020).mp4'
+    assert os.path.samefile(dst, small) and '[QUALITY]' not in capsys.readouterr().out

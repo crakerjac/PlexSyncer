@@ -33,7 +33,7 @@ from werkzeug.exceptions import HTTPException
 
 from quality_presets import QUALITY_PRESETS, parse_ffmpeg_env
 
-VERSION     = 'v2.2.0'
+VERSION     = 'v2.3.0'
 SCRIPT_DIR  = os.path.dirname(os.path.abspath(__file__))
 CONFIGS_DIR = os.path.join(SCRIPT_DIR, 'configs')
 STATE_DIR   = os.path.join(CONFIGS_DIR, '_state')   # UI-only state (last sync summaries)

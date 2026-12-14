@@ -1013,7 +1013,7 @@ async function renderSettings() {
       <section class="section" id="devices">
         <div class="section-h"><h2>Devices</h2><button class="btn sm" data-act="add-device">+ Add device</button></div>
         ${a.slots.length ? `<div class="tbl"><div class="tbl-inner"><div class="tbl-row head"><span>Device</span><span>Browse as</span><span>Max quality</span><span>Budget</span><span>In folder</span><span></span></div>${devRows}</div></div>
-        <p class="hint" style="margin:0">Max quality makes smaller copies of anything above that resolution or bitrate, for older tablets or to save space. Originals are untouched, and files that are already small enough are linked as they are. The budget only drives the storage bar in the queue. Nothing is blocked if you go over it.</p>` : '<p class="muted" style="margin:0">No devices yet.</p>'}
+        <p class="hint" style="margin:0">Max quality makes smaller copies of files above that bitrate, or more than one step above that resolution (4K on a 720p setting), for older tablets or to save space. If any version Plex already has fits, including Plex's own optimized versions, the smallest is linked instead. Copies are never aimed above the source's bitrate, and a copy that wouldn't save space is skipped. Originals are untouched. The budget only drives the storage bar in the queue. Nothing is blocked if you go over it.</p>` : '<p class="muted" style="margin:0">No devices yet.</p>'}
       </section>
 
       <section class="section" id="sync">

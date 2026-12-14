@@ -51,7 +51,9 @@ from plexapi.server import PlexServer
 from plexapi.video import Show
 
 from quality_presets import (
-    pick_best_media, slot_preset, preset_dir, exceeds_preset, find_cached,
+    pick_best_media, slot_preset, preset_dir, find_cached, plan_preset,
+    load_skips, add_skip, media_size, media_file, smallest_media, target_video_kbps,
+    MIN_SAVING,
     media_height, media_width, video_kbps, parse_ffmpeg_env, QUALITY_PRESETS,
 )
 
@@ -540,13 +542,15 @@ def transcode_file(
     preset: Optional[dict] = None,
     media=None,
     hw_decode: bool = False,
+    target_kbps: Optional[int] = None,
 ) -> bool:
     """
     Transcode src to dst as H.264/AAC MP4.
 
     Without a preset this is the codec fix: same resolution, constant quality.
     With a device quality preset (see quality_presets.py) the output is also
-    scaled down to the preset's height and its bitrate is capped.
+    scaled down to the preset's height and its video bitrate is capped at
+    target_kbps (default: the preset's own video bitrate).
 
     Tier 0 (preset + hw_decode): decode, scale and encode all on the GPU.
             scale_vaapi gets extra_hw_frames=32: its default output pool is
@@ -577,12 +581,13 @@ def transcode_file(
     src_h = media_height(media) if media is not None else None
     target_h = preset['height'] if preset and src_h and src_h > preset['height'] else None
     if preset:
-        vk = video_kbps(preset)
+        vk = target_kbps or video_kbps(preset)
         vaapi_rate = ['-rc_mode', 'VBR', '-b:v', f'{int(vk * 0.85)}k',
                       '-maxrate', f'{vk}k', '-bufsize', f'{vk * 2}k']
         x264_rate  = ['-crf', str(quality), '-maxrate', f'{vk}k', '-bufsize', f'{vk * 2}k']
         print(f"    Target: {preset['label']}"
-              + (f'  ({src_h}p → {target_h}p)' if target_h else ''), flush=True)
+              + (f'  ({src_h}p → {target_h}p)' if target_h else '')
+              + f'  · video ≤ {vk} kbps', flush=True)
     else:
         vaapi_rate = ['-global_quality', str(quality)]
         x264_rate  = ['-crf', str(quality)]
@@ -702,6 +707,31 @@ def _source_desc(codec, media) -> str:
     return ' '.join(bits)
 
 
+def _not_smaller(item, rk: str, source_media, out_path: str, quality_dir: str) -> bool:
+    """After a preset re-encode: if the copy isn't at least MIN_SAVING smaller
+    than the smallest version Plex already has, delete it and remember that,
+    so the device gets the smaller file and the item isn't redone every night.
+    Copies of incompatible codecs are always kept: the device needs them."""
+    if (getattr(source_media, 'videoCodec', '') or '').lower() in INCOMPATIBLE_VIDEO_CODECS:
+        return False
+    smallest = smallest_media(item)
+    best = media_size(smallest) if smallest is not None else float('inf')
+    try:
+        out = os.path.getsize(out_path)
+    except OSError:
+        return False
+    if best == float('inf') or out < best * (1 - MIN_SAVING):
+        return False
+    print(f'    ↩ Not worth it: {out / 1048576:.1f} MB vs {best / 1048576:.1f} MB '
+          f'already in Plex — keeping the smaller file.', flush=True)
+    try:
+        os.remove(out_path)
+    except OSError:
+        pass
+    add_skip(quality_dir, rk, media_size(source_media), out, best)
+    return True
+
+
 def optimize_slot(slot_name: str, plex: PlexServer, plex_cfg: dict,
                   dry_run: bool = False,
                   sync_root: str = '',
@@ -741,18 +771,42 @@ def optimize_slot(slot_name: str, plex: PlexServer, plex_cfg: dict,
     transcoded   = []
     failed       = []
     skipped      = []   # incompatible, but codec optimization is off
+    not_smaller  = []   # re-encoded, but no smaller than a version Plex had
     targets      = []   # (dir, rk) for every item routed to a cache dir
     work         = []   # items still to transcode (filled by the first pass)
 
+    quality_dir = preset_dir(optimized_dir, preset) if preset else None
+    skips       = load_skips(quality_dir) if preset else {}
+
     for rk, (item, src_path, codec, media) in all_items.items():
-        codec_lower = (codec or '').lower()
         title       = getattr(item, 'title', rk)
         show_title  = getattr(item, 'grandparentTitle', None)
         label       = f'[{show_title}] {title}' if show_title else title
-        is_incompat = codec_lower in INCOMPATIBLE_VIDEO_CODECS
-        # A dry run reports codec fixes even while they're switched off.
-        target_dir  = target_dir_for(optimized_dir, preset, codec, media,
-                                     codec_fix_on or dry_run)
+
+        if preset:
+            # Every version Plex has counts; a copy we already made always wins.
+            action, what = plan_preset(item, preset, quality_dir, skips)
+            if action == 'cached':
+                targets.append((quality_dir, rk))
+                already_done.append({'rk': rk, 'title': label, 'codec': codec,
+                                     'kind': preset['key']})
+                print(f'  ✓ Already optimized: {label}')
+                continue
+            if action in ('fits', 'skipped'):
+                compatible.append({'rk': rk, 'title': label, 'codec': codec})
+                continue
+            if what is None:
+                continue
+            media    = what               # re-encode from an original
+            src_path = media_file(media)
+            codec    = getattr(media, 'videoCodec', None)
+            target_dir = quality_dir
+        else:
+            # A dry run reports codec fixes even while they're switched off.
+            target_dir = target_dir_for(optimized_dir, None, codec, media,
+                                        codec_fix_on or dry_run)
+
+        is_incompat = (codec or '').lower() in INCOMPATIBLE_VIDEO_CODECS
         if target_dir is None:
             if is_incompat:
                 skipped.append({'rk': rk, 'title': label, 'codec': codec})
@@ -817,12 +871,17 @@ def optimize_slot(slot_name: str, plex: PlexServer, plex_cfg: dict,
 
         os.makedirs(target_dir, exist_ok=True)
         t0 = time.monotonic()
+        use_preset = preset if kind != 'codec' else None
         ok = transcode_file(src_path, opt_path, vaapi_device, quality, audio_bitrate,
-                            preset=preset if kind != 'codec' else None, media=media,
-                            hw_decode=not is_incompat)
+                            preset=use_preset, media=media,
+                            hw_decode=not is_incompat,
+                            target_kbps=target_video_kbps(use_preset, media) if use_preset else None)
         if ok:
-            transcoded.append(entry)
             record_speed(sync_root, kind, entry['secs'], time.monotonic() - t0)
+            if use_preset and _not_smaller(item, rk, media, opt_path, target_dir):
+                not_smaller.append(entry)
+            else:
+                transcoded.append(entry)
         elif _check_cancel():
             pass    # killed by Stop — neither transcoded nor failed
         else:
@@ -836,11 +895,12 @@ def optimize_slot(slot_name: str, plex: PlexServer, plex_cfg: dict,
         'transcoded':  transcoded,
         'failed':      failed,
         'skipped':     skipped,
+        'not_smaller': not_smaller,
         'targets':     targets,
         'would_do':    incompatible if dry_run else [],
         'cancelled':   [] if dry_run else [
             i for i in incompatible
-            if i['rk'] not in {t['rk'] for t in transcoded + failed}
+            if i['rk'] not in {t['rk'] for t in transcoded + failed + not_smaller}
         ] if _CANCELLED else [],
     }
 
@@ -898,13 +958,16 @@ def print_summary(results: list, dry_run: bool) -> None:
 
     print()
     if dry_run:
-        print(f'  Compatible (no action needed) : {total_compatible}')
+        print(f'  Fine as is (no action needed) : {total_compatible}')
         print(f'  Already optimized             : {total_already}')
         print(f'  Would transcode               : {total_would}')
     else:
-        print(f'  Compatible (no action needed) : {total_compatible}')
+        print(f'  Fine as is (no action needed) : {total_compatible}')
         print(f'  Already optimized             : {total_already}')
         print(f'  Newly transcoded              : {total_transcoded}')
+        n_ns = sum(len(r.get('not_smaller', [])) for r in results)
+        if n_ns:
+            print(f'  Not smaller (kept Plex file)  : {n_ns}')
         if total_failed:
             print(f'  Failed                        : {total_failed}  ← check output above')
         if _CANCELLED:
@@ -917,13 +980,15 @@ def print_summary(results: list, dry_run: bool) -> None:
 # ══════════════════════════════════════════════════════════════════════════════
 
 def target_dir_for(optimized_dir: str, preset: Optional[dict], codec,
-                   media, codec_fix_on: bool) -> Optional[str]:
+                   media, codec_fix_on: bool, item=None) -> Optional[str]:
     """Which cache dir an item belongs in for a slot, or None if it needs no copy.
-    Must match the routing in optimize_slot()."""
-    is_incompat = (codec or '').lower() in INCOMPATIBLE_VIDEO_CODECS
-    if preset and (is_incompat or exceeds_preset(media, preset)):
-        return preset_dir(optimized_dir, preset)
-    if is_incompat and codec_fix_on:
+    Must match the routing in optimize_slot(). With a preset, item is needed:
+    every version of it counts, and a copy already made is always kept."""
+    if preset:
+        qdir = preset_dir(optimized_dir, preset)
+        action, _ = plan_preset(item, preset, qdir, load_skips(qdir))
+        return qdir if action in ('cached', 'transcode') else None
+    if (codec or '').lower() in INCOMPATIBLE_VIDEO_CODECS and codec_fix_on:
         return optimized_dir
     return None
 
@@ -1142,8 +1207,14 @@ def main() -> None:
             continue
         other_items = collect_items_for_slot(plex_for(other_cfg), other_cfg)
         other_preset = slot_preset(other_cfg)
+        other_skips = load_skips(preset_dir(optimized_dir, other_preset)) if other_preset else {}
         for rk, (_item, _src, codec, media) in other_items.items():
-            d = target_dir_for(optimized_dir, other_preset, codec, media, codec_fix_on)
+            if other_preset:
+                qdir = preset_dir(optimized_dir, other_preset)
+                action, _ = plan_preset(_item, other_preset, qdir, other_skips)
+                d = qdir if action in ('cached', 'transcode') else None
+            else:
+                d = target_dir_for(optimized_dir, None, codec, media, codec_fix_on)
             if d:
                 active.setdefault(d, set()).add(rk)
 
