@@ -896,14 +896,24 @@ async function renderOptimizeStatus() {
     const acts = actionsFor(st);
     if (acts !== shownActions) { $('#opt-actions').innerHTML = acts; shownActions = acts; }
     const logEl = $('#job-log');
-    if (r.reset) {
+    if (r.offset === undefined) {
+      // Server from before ?offset= support (not restarted yet): it sends the last
+      // 200 lines each time. Swap the text but keep the reader's place.
+      const text = r.log || 'No log yet.';
+      if (logEl.textContent !== text) {
+        const follow = logAtBottom(logEl); const top = logEl.scrollTop;
+        logEl.textContent = text;
+        logEl.scrollTop = follow ? logEl.scrollHeight : top;
+      }
+      offset = '';
+    } else if (r.reset) {
       logEl.textContent = r.text || 'No log yet.';
       logEl.scrollTop = logEl.scrollHeight;
     } else if (r.text) {
       if (logEl.textContent === 'No log yet.') logEl.textContent = '';
       appendLog(logEl, r.text);
     }
-    offset = r.offset;
+    if (r.offset !== undefined) offset = r.offset;
     if (!st || st.state !== 'running') clearInterval(S.timers.poll);
   };
   await draw();
