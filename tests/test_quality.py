@@ -29,10 +29,10 @@ def _movie(rk, title, media):
 P480 = qp.get_preset('480p-1500')
 
 
-def _ver(w, h, kbps, size, codec='h264', path=None, plex=False):
+def _ver(w, h, kbps, size, codec='h264', path=None, plex=False, profile=None):
     """One version of an item, Plex-optimized (proxyType 42) or original."""
     part = types.SimpleNamespace(file=path or f'/src/{w}x{h}_{kbps}.mp4', size=size)
-    return types.SimpleNamespace(height=h, width=w, bitrate=kbps, videoCodec=codec,
+    return types.SimpleNamespace(height=h, width=w, bitrate=kbps, videoCodec=codec, videoProfile=profile,
                                  videoResolution=str(h), parts=[part], duration=1_320_000,
                                  proxyType=42 if plex else None, target='TopNotFamily-3Mbps' if plex else None)
 
@@ -354,3 +354,66 @@ def test_sync_links_fitting_plex_version(tmp_path, capsys):
                      optimized_dir=str(tmp_path / '_optimized'), preset=P720, quality_dir=str(qdir))
     dst = tmp_path / 'Tab' / 'Movies' / 'UHD (2020)' / 'UHD (2020).mp4'
     assert os.path.samefile(dst, small) and '[QUALITY]' not in capsys.readouterr().out
+
+
+def test_unplayable_version_never_wins_on_size(tmp_path, monkeypatch):
+    """A smaller version the device can't play doesn't make our copy 'not worth it'."""
+    import plex_optimize as po
+    uhd_file = tmp_path / 'uhd.mkv'; uhd_file.write_text('4k')
+    uhd = _ver(3840, 2160, 20000, 10_000, path=str(uhd_file))
+    divx = _ver(640, 272, 1000, 500, codec='mpeg4')          # tiny, but unplayable
+    items = {'6': (_item(6, 'Mixed', uhd, divx), str(uhd_file), 'h264', uhd)}
+    monkeypatch.setattr(po, 'record_speed', lambda *a, **k: None)
+    monkeypatch.setattr(po, 'write_status', lambda *a, **k: None)
+    monkeypatch.setattr(po, 'transcode_file',
+                        lambda src, dst, *a, **k: open(dst, 'w').write('x' * 2000) and True)
+    r = po.optimize_slot('Tab', None, {'sync_root': str(tmp_path)}, sync_root=str(tmp_path),
+                         config={'max_quality': '720p-3000'}, all_items=items)
+    assert [i['rk'] for i in r['transcoded']] == ['6'] and not r['not_smaller']
+    assert qp.smallest_media(items['6'][0], playable_only=True) is uhd
+
+
+def test_ten_bit_gets_a_hardware_friendly_copy_unless_hdr(tmp_path, monkeypatch, capsys):
+    """10-bit HEVC plays in software on a Tab A7 (battery), so capped devices get
+    an 8-bit H.264 copy, at the source's full bitrate. HDR keeps the original."""
+    import plex_optimize as po
+    import plex_hardlink_sync as hs
+    qdir = str(tmp_path / '_optimized' / '720p-3000')
+    obs = _ver(1624, 1080, 2400, 1865 * 2**20, codec='hevc', profile='main 10')
+    hevc8 = _ver(1920, 1080, 2400, 1, codec='hevc', profile='main')
+    assert qp.plan_preset(_item(1, 'Obsession', obs), P720, qdir) == ('transcode', obs)
+    assert qp.plan_preset(_item(1, 'Obsession', obs), P720, qdir, hdr=True) == ('fits', obs)
+    assert qp.plan_preset(_item(2, 'Eight', hevc8), P720, qdir)[0] == 'fits'
+    assert not qp.fits_preset(_ver(1920, 1080, 2000, 1, codec='h264', profile='high 10'), P720)
+    assert not qp.fits_preset(_ver(1920, 1080, 2000, 1, codec='av1'), P720)
+    assert qp.target_video_kbps(P720, obs) == 2400              # HEVC source: full bitrate
+    assert qp.target_video_kbps(P720, _ver(3840, 1600, 2000, 1)) == 1400   # H.264: 70%
+
+    # optimizer: one HDR lookup, remembered; SDR -> copy, HDR -> original
+    f1, f2 = tmp_path / 'obs.mkv', tmp_path / 'hdr.mkv'
+    f1.write_text('a'); f2.write_text('b')
+    sdr = _ver(1624, 1080, 2400, 1865 * 2**20, codec='hevc', profile='main 10', path=str(f1))
+    hdr = _ver(1920, 800, 2400, 1900 * 2**20, codec='hevc', profile='main 10', path=str(f2))
+    items = {'1': (_item(1, 'Obsession', sdr), str(f1), 'hevc', sdr),
+             '3': (_item(3, 'Dune', hdr), str(f2), 'hevc', hdr)}
+    looked = []
+    monkeypatch.setattr(po, '_lookup_hdr', lambda item, m: looked.append(item.ratingKey) or item.ratingKey == 3)
+    monkeypatch.setattr(po, 'record_speed', lambda *a, **k: None)
+    monkeypatch.setattr(po, 'write_status', lambda *a, **k: None)
+    made = []
+    monkeypatch.setattr(po, 'transcode_file', lambda src, dst, *a, **k: made.append((src, k['target_kbps']))
+                        or open(dst, 'w').write('x') and True)
+    cfg = {'sync_root': str(tmp_path)}
+    r = po.optimize_slot('Tab', None, cfg, sync_root=str(tmp_path),
+                         config={'max_quality': '720p-3000'}, all_items=items)
+    assert made == [(str(f1), 2400)] and [i['rk'] for i in r['transcoded']] == ['1']
+    assert 'Kept original (HDR, 10-bit): Dune' in capsys.readouterr().out
+    assert qp.load_hdr(str(tmp_path / '_optimized')) == {'1': False, '3': True}
+    po.optimize_slot('Tab', None, cfg, dry_run=True, sync_root=str(tmp_path),
+                     config={'max_quality': '720p-3000'}, all_items=items)
+    assert sorted(looked) == [1, 3]                              # not looked up again
+
+    # sync: HDR original linked as is, nothing reported pending
+    hs.sync_slot_dir(str(tmp_path / 'Tab'), {'3': (items['3'][0], str(f2), 'mkv')}, 'sid', 'NAS',
+                     optimized_dir=str(tmp_path / '_optimized'), preset=P720, quality_dir=qdir)
+    assert '[QUALITY]' not in capsys.readouterr().out

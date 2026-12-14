@@ -41,7 +41,7 @@ from plexapi.video import Show
 
 from quality_presets import (
     pick_best_media, slot_preset, preset_dir as _preset_dir, find_cached,
-    plan_preset, load_skips, media_file,
+    plan_preset, load_skips, load_hdr, media_file,
 )
 
 # ── Constants ─────────────────────────────────────────────────────────────────
@@ -529,6 +529,7 @@ def sync_slot_dir(sync_dir: str, all_items: dict,
     happens to exist, then the original."""
     os.makedirs(sync_dir, exist_ok=True)
     skips = load_skips(quality_dir) if preset else {}
+    hdr_known = load_hdr(optimized_dir or (os.path.dirname(quality_dir) if quality_dir else None)) if preset else {}
 
     exp_video: dict = {}
     exp_subs:  dict = {}
@@ -547,7 +548,8 @@ def sync_slot_dir(sync_dir: str, all_items: dict,
         if preset:
             # A copy we made wins; else the smallest version Plex has that fits
             # (original or Plex-optimized); else the original for now.
-            action, what = plan_preset(item, preset, quality_dir, skips)
+            action, what = plan_preset(item, preset, quality_dir, skips,
+                                       bool(hdr_known.get(rk)))
             if action == 'cached':
                 opt = what
             elif action in ('fits', 'skipped') and what is not None and media_file(what):

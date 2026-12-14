@@ -112,6 +112,29 @@ def is_incompatible(codec) -> bool:
     return bool(codec) and str(codec).lower() in INCOMPATIBLE_VIDEO_CODECS
 
 
+# What a capped device should get as is: formats an older tablet decodes in
+# hardware. Software decoding plays a 10-bit HEVC film fine on a Galaxy Tab A7
+# but costs battery, so those get an 8-bit H.264 copy. Exception: HDR sources
+# (see HDR_FILE): PlexSyncer can't convert HDR colours yet, and the player does
+# it properly from the original, so those keep the original.
+HW_FRIENDLY_CODECS = {'h264', 'hevc'}
+HDR_FILE = '.hdr.json'
+
+
+def is_high_bit_depth(media) -> bool:
+    """10-bit or 4:2:2/4:4:4 video, from Plex's profile ("main 10", "high 10")."""
+    prof = str(getattr(media, 'videoProfile', '') or '').lower()
+    return any(t in prof for t in ('10', '12', '4:2:2', '4:4:4', 'rext'))
+
+
+def is_hw_friendly(media, hdr: bool = False) -> bool:
+    """8-bit H.264 or HEVC. A high-bit-depth HDR file counts as fine (hdr=True)."""
+    codec = str(getattr(media, 'videoCodec', '') or '').lower()
+    if codec not in HW_FRIENDLY_CODECS:
+        return False
+    return hdr or not is_high_bit_depth(media)
+
+
 def media_bitrate(media) -> int:
     try:
         return int(getattr(media, 'bitrate', 0) or 0)
@@ -139,11 +162,12 @@ def is_plex_optimized(media) -> bool:
     return bool(getattr(media, 'proxyType', None) or getattr(media, 'target', None))
 
 
-def fits_preset(media, preset: Optional[dict]) -> bool:
-    """True if this version can go to a device on this preset as it is."""
+def fits_preset(media, preset: Optional[dict], hdr: bool = False) -> bool:
+    """True if this version can go to a device on this preset as it is:
+    hardware-friendly codec, bitrate and resolution within the preset."""
     if not preset or media is None:
         return True
-    if is_incompatible(getattr(media, 'videoCodec', None)):
+    if not is_hw_friendly(media, hdr):
         return False
     if media_bitrate(media) > preset['kbps'] * BITRATE_SLACK:
         return False
@@ -165,14 +189,17 @@ def _versions(item) -> list:
         return []
 
 
-def smallest_media(item):
+def smallest_media(item, playable_only: bool = False, hdr: bool = False):
+    """Smallest version; with playable_only, only hardware-friendly versions."""
     vs = _versions(item)
+    if playable_only:
+        vs = [m for m in vs if is_hw_friendly(m, hdr)]
     return min(vs, key=lambda m: (media_size(m), media_bitrate(m) or 999_999)) if vs else None
 
 
-def smallest_fitting(item, preset: dict):
+def smallest_fitting(item, preset: dict, hdr: bool = False):
     """Smallest version Plex already has (original or Plex-optimized) that fits."""
-    fits = [m for m in _versions(item) if fits_preset(m, preset)]
+    fits = [m for m in _versions(item) if fits_preset(m, preset, hdr)]
     return min(fits, key=lambda m: (media_size(m), media_bitrate(m) or 999_999)) if fits else None
 
 
@@ -192,10 +219,13 @@ def pick_source_media(item, preset: dict):
 
 def target_video_kbps(preset: dict, source_media) -> int:
     """Video bitrate ceiling for a re-encode: the preset's, or a share of the
-    source's bitrate when that's lower."""
+    source's bitrate when that's lower. HEVC/VP9/AV1 pack about half again
+    more picture per bit than H.264, so those sources get their full bitrate."""
     vk = video_kbps(preset)
     br = media_bitrate(source_media) if source_media is not None else 0
-    return min(vk, max(200, int(br * SOURCE_BITRATE_SHARE))) if br else vk
+    codec = str(getattr(source_media, 'videoCodec', '') or '').lower()
+    share = 1.0 if codec in ('hevc', 'vp9', 'av1') else SOURCE_BITRATE_SHARE
+    return min(vk, max(200, int(br * share))) if br else vk
 
 
 def load_skips(directory: Optional[str]) -> dict:
@@ -223,25 +253,51 @@ def add_skip(directory: str, rk: str, src_size, out_size, smallest_size) -> None
     os.replace(tmp, os.path.join(directory, SKIP_FILE))
 
 
+def load_hdr(optimized_dir: Optional[str]) -> dict:
+    """ratingKey -> True/False: whether a high-bit-depth source is HDR.
+    Filled by the optimizer (one Plex lookup per such file), read by sync."""
+    import json
+    if not optimized_dir:
+        return {}
+    try:
+        with open(os.path.join(optimized_dir, HDR_FILE)) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_hdr(optimized_dir: str, data: dict) -> None:
+    import json
+    os.makedirs(optimized_dir, exist_ok=True)
+    tmp = os.path.join(optimized_dir, HDR_FILE + '.tmp')
+    with open(tmp, 'w') as f:
+        json.dump(data, f, indent=1)
+    os.replace(tmp, os.path.join(optimized_dir, HDR_FILE))
+
+
 def plan_preset(item, preset: dict, quality_dir: Optional[str],
-                skips: Optional[dict] = None) -> tuple:
-    """What a device on this preset gets for one item:
+                skips: Optional[dict] = None, hdr: bool = False) -> tuple:
+    """What a device on this preset gets for one item. hdr: the item's
+    high-bit-depth source is HDR (keep it rather than wash out its colours).
       ('cached',    path)   a copy we already made: always kept, never redone
       ('fits',      media)  an existing version that fits: link it as is
       ('skipped',   media)  re-encoding didn't save space: link the smallest
+                            playable version
       ('transcode', media)  make a copy from this source version
     """
     rk = str(getattr(item, 'ratingKey', ''))
     cached = find_cached(quality_dir, rk)
     if cached:
         return 'cached', cached
-    fit = smallest_fitting(item, preset)
+    fit = smallest_fitting(item, preset, hdr)
     if fit is not None:
         return 'fits', fit
     src = pick_source_media(item, preset)
     skip = (skips or {}).get(rk)
-    if skip and src is not None and skip.get('src_size') == media_size(src):
-        return 'skipped', smallest_media(item)
+    playable = smallest_media(item, playable_only=True, hdr=hdr)
+    if skip and src is not None and playable is not None and skip.get('src_size') == media_size(src):
+        return 'skipped', playable
     return 'transcode', src
 
 

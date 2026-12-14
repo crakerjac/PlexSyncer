@@ -53,7 +53,7 @@ from plexapi.video import Show
 from quality_presets import (
     pick_best_media, slot_preset, preset_dir, find_cached, plan_preset,
     load_skips, add_skip, media_size, media_file, smallest_media, target_video_kbps,
-    MIN_SAVING,
+    MIN_SAVING, load_hdr, save_hdr, is_high_bit_depth, HW_FRIENDLY_CODECS,
     media_height, media_width, video_kbps, parse_ffmpeg_env, QUALITY_PRESETS,
 )
 
@@ -707,14 +707,39 @@ def _source_desc(codec, media) -> str:
     return ' '.join(bits)
 
 
+def _lookup_hdr(item, media) -> bool:
+    """Whether this source version is HDR (PQ, HLG or Dolby Vision). One Plex
+    request: stream details aren't in library listings. False if unsure."""
+    try:
+        full = item._server.fetchItem(int(item.ratingKey))
+        for m in full.media:
+            if getattr(media, 'id', None) not in (None, m.id):
+                continue
+            for part in m.parts:
+                for st in part.videoStreams():
+                    trc = str(getattr(st, 'colorTrc', '') or '').lower()
+                    if trc in ('smpte2084', 'arib-std-b67') or getattr(st, 'DOVIPresent', False):
+                        return True
+    except Exception as e:
+        print(f'    [WARNING] Could not check HDR for {getattr(item, "title", "?")}: {e}')
+    return False
+
+
+def _needs_hdr_check(media) -> bool:
+    return (media is not None and is_high_bit_depth(media)
+            and str(getattr(media, 'videoCodec', '') or '').lower() in HW_FRIENDLY_CODECS)
+
+
 def _not_smaller(item, rk: str, source_media, out_path: str, quality_dir: str) -> bool:
     """After a preset re-encode: if the copy isn't at least MIN_SAVING smaller
-    than the smallest version Plex already has, delete it and remember that,
-    so the device gets the smaller file and the item isn't redone every night.
-    Copies of incompatible codecs are always kept: the device needs them."""
+    than the smallest version Plex already has that the device can play,
+    delete it and remember that, so the device gets the smaller file and the
+    item isn't redone every night. If nothing else is playable (the original
+    is an old codec), the copy is always kept, whatever its size: a smaller
+    file the device can't play is no use."""
     if (getattr(source_media, 'videoCodec', '') or '').lower() in INCOMPATIBLE_VIDEO_CODECS:
         return False
-    smallest = smallest_media(item)
+    smallest = smallest_media(item, playable_only=True)   # hardware-friendly only
     best = media_size(smallest) if smallest is not None else float('inf')
     try:
         out = os.path.getsize(out_path)
@@ -777,6 +802,8 @@ def optimize_slot(slot_name: str, plex: PlexServer, plex_cfg: dict,
 
     quality_dir = preset_dir(optimized_dir, preset) if preset else None
     skips       = load_skips(quality_dir) if preset else {}
+    hdr_cache   = load_hdr(optimized_dir) if preset else {}
+    hdr_before  = dict(hdr_cache)
 
     for rk, (item, src_path, codec, media) in all_items.items():
         title       = getattr(item, 'title', rk)
@@ -785,7 +812,19 @@ def optimize_slot(slot_name: str, plex: PlexServer, plex_cfg: dict,
 
         if preset:
             # Every version Plex has counts; a copy we already made always wins.
-            action, what = plan_preset(item, preset, quality_dir, skips)
+            hdr = bool(hdr_cache.get(rk))
+            action, what = plan_preset(item, preset, quality_dir, skips, hdr)
+            if action == 'transcode' and rk not in hdr_cache and _needs_hdr_check(what):
+                # 10-bit H.264/HEVC is only converted for hardware decoding if
+                # it isn't HDR: we'd wash out its colours.
+                hdr_cache[rk] = hdr = _lookup_hdr(item, what)
+                if hdr:
+                    action, what = plan_preset(item, preset, quality_dir, skips, hdr)
+            if hdr and action == 'fits':
+                print(f'  ✓ Kept original (HDR, 10-bit): {label}')
+            elif hdr and action == 'transcode':
+                print(f'  ! HDR source too big for {preset["label"]}: {label} — '
+                      f'the copy\'s colours may look flat (no HDR conversion yet)')
             if action == 'cached':
                 targets.append((quality_dir, rk))
                 already_done.append({'rk': rk, 'title': label, 'codec': codec,
@@ -834,6 +873,12 @@ def optimize_slot(slot_name: str, plex: PlexServer, plex_cfg: dict,
             print(f'  ⚠ Would transcode: {label}  [{desc}]')
             continue
         work.append((entry, item, src_path, media, target_dir, opt_path, kind, is_incompat, label, desc))
+
+    if preset and hdr_cache != hdr_before and sync_root and not dry_run:
+        try:
+            save_hdr(optimized_dir, hdr_cache)
+        except OSError as e:
+            print(f'  [WARNING] Could not save HDR notes: {e}')
 
     # Second pass: transcode. Splitting the scan from the encoding means the total
     # is known up front, so every file is numbered "[i/N]" in the log and the
@@ -1208,10 +1253,12 @@ def main() -> None:
         other_items = collect_items_for_slot(plex_for(other_cfg), other_cfg)
         other_preset = slot_preset(other_cfg)
         other_skips = load_skips(preset_dir(optimized_dir, other_preset)) if other_preset else {}
+        hdr_known   = load_hdr(optimized_dir)
         for rk, (_item, _src, codec, media) in other_items.items():
             if other_preset:
                 qdir = preset_dir(optimized_dir, other_preset)
-                action, _ = plan_preset(_item, other_preset, qdir, other_skips)
+                action, _ = plan_preset(_item, other_preset, qdir, other_skips,
+                                        bool(hdr_known.get(rk)))
                 d = qdir if action in ('cached', 'transcode') else None
             else:
                 d = target_dir_for(optimized_dir, None, codec, media, codec_fix_on)
