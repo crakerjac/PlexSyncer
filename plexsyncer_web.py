@@ -415,6 +415,28 @@ def tail_log(n=200) -> str:
         return ''
 
 
+def read_log_since(offset, first_lines=1000, max_bytes=2_000_000) -> dict:
+    """Incremental read of the optimizer log, for a live view that only appends.
+
+    offset None (first call), or past the end (the log was truncated for a new
+    run): return the last `first_lines` lines and reset=True. Otherwise return
+    complete lines written since `offset`; a half-written last line waits for
+    the next poll so a multi-byte character is never split.
+    """
+    try:
+        size = os.path.getsize(LOG_FILE)
+    except OSError:
+        return {'text': '', 'offset': 0, 'reset': offset not in (None, 0)}
+    if offset is None or offset > size:
+        return {'text': tail_log(first_lines), 'offset': size, 'reset': True}
+    with open(LOG_FILE, 'rb') as f:
+        f.seek(offset)
+        data = f.read(max_bytes)
+    cut = data.rfind(b'\n')
+    data = data[:cut + 1] if cut >= 0 else b''
+    return {'text': data.decode('utf-8', errors='replace'), 'offset': offset + len(data), 'reset': False}
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # JOBS — sync / optimize run in background threads; the browser polls output
 # ══════════════════════════════════════════════════════════════════════════════
@@ -852,6 +874,12 @@ def api_optimize_dismiss():
 
 @app.get('/api/optimize/log')
 def api_optimize_log():
+    # ?offset=N: only what was written since byte N (the live view appends it);
+    # ?offset= (empty): start a live view with the last 1,000 lines.
+    if 'offset' in request.args:
+        raw = request.args.get('offset')
+        offset = int(raw) if raw and raw.isdigit() else None
+        return jsonify({'status': read_optimize_status(), **read_log_since(offset)})
     return jsonify({'status': read_optimize_status(), 'log': tail_log(200)})
 
 

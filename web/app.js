@@ -704,36 +704,69 @@ async function renderJob(id) {
     return;
   }
   const lines = job.lines;
-  const draw = () => {
-    const html = jobHtml(job, lines);
+  // Full draw only on open and when the run finishes. While it runs, each poll
+  // appends to the existing log box and updates a few text nodes. Replacing the
+  // page every 0.7 s threw the reader back to the top of the log and, on phones,
+  // killed any scroll gesture in progress.
+  const fullDraw = () => {
     const logEl = $('#job-log');
-    const wasAtBottom = logEl && logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 40;
+    const keep = logEl ? { top: logEl.scrollTop, bottom: logAtBottom(logEl) } : null;
     const openState = $('#log-details') ? $('#log-details').open : !job.done;
-    $('#app').innerHTML = html;
+    const pageY = window.scrollY;
+    $('#app').innerHTML = jobHtml(job, lines);
     const d = $('#log-details'); if (d) d.open = job.done ? (job.rc !== 0 || openState && !job.summary) : true;
-    const nl = $('#job-log'); if (nl && (wasAtBottom || !logEl)) nl.scrollTop = nl.scrollHeight;
+    const nl = $('#job-log');
+    if (nl) nl.scrollTop = !keep || keep.bottom ? nl.scrollHeight : keep.top;
+    if (keep) window.scrollTo(0, pageY);
   };
-  draw();
+  const liveUpdate = (newLines) => {
+    if (newLines.length) appendLog($('#job-log'), (lines.length > newLines.length ? '\n' : '') + newLines.join('\n'));
+    const tpl = document.createElement('template');
+    tpl.innerHTML = jobHtml(job, lines, false);
+    // Text-only parts first (no spinner restart, no button re-creation)…
+    for (const id of ['job-title', 'job-sub', 'log-count']) {
+      const n = tpl.content.getElementById(id); const o = document.getElementById(id);
+      if (n && o && o.textContent !== n.textContent) o.textContent = n.textContent;
+    }
+    // …then blocks that change rarely, only when they actually differ.
+    for (const id of ['job-actions', 'job-steps']) {
+      const n = tpl.content.getElementById(id); const o = document.getElementById(id);
+      if (n && o && o.innerHTML !== n.innerHTML) o.innerHTML = n.innerHTML;
+    }
+  };
+  fullDraw();
   if (job.done) return;
   S.timers.poll = setInterval(async () => {
     try {
       const upd = await api('GET', `/api/jobs/${encodeURIComponent(id)}?since=${lines.length}`);
       lines.push(...upd.lines);
       Object.assign(job, upd, { lines });
-      draw();
       if (upd.done) {
         clearInterval(S.timers.poll);
         S.app = await api('GET', '/api/state');
+        fullDraw();
+      } else {
+        liveUpdate(upd.lines);
       }
     } catch (_) { /* transient; keep polling */ }
   }, 700);
+}
+
+// ── Live log helpers ─────────────────────────────────────────────────────────
+// Follow new output only when the reader is already at the bottom.
+const logAtBottom = (el) => el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+function appendLog(el, text) {
+  if (!el || !text) return;
+  const follow = logAtBottom(el);
+  el.appendChild(document.createTextNode(text));
+  if (follow) el.scrollTop = el.scrollHeight;
 }
 
 function subbarHtml(crumb) {
   return `<header class="subbar"><a class="btn" href="#/">${icon('back')}Back to queue</a><span class="brand-name">PlexSyncer</span><span class="crumb">${esc(crumb)}</span></header>`;
 }
 
-function jobHtml(job, lines) {
+function jobHtml(job, lines, withLog = true) {
   const slot = esc(job.slot);
   const running = !job.done;
   const ok = job.done && job.rc === 0;
@@ -769,7 +802,7 @@ function jobHtml(job, lines) {
   }
 
   let body = '';
-  if (isSync) body += stepsHtml(lines, job.done, s);
+  if (isSync) body += `<div id="job-steps">${stepsHtml(lines, job.done, s)}</div>`;
   if (!running && job.kind === 'optimize_scan' && ok) body += estimateHtml(job.estimate);
   if (!running && job.kind === 'optimize_scan' && !optimizeEnabled(job.slot)) {
     body += `<div class="banner warn" style="margin:0">${icon('alert')}<div class="grow"><b>Optimization is turned off</b><div class="sub">The check below shows what would be converted. Turn on optimization in Settings to run it.</div></div><a class="btn sm" href="#/settings" data-anchor="optimization">Open settings</a></div>`;
@@ -796,11 +829,11 @@ function jobHtml(job, lines) {
     body += `<div class="two"><section class="card"><h2 class="card-h">Added · ${s.added.length}</h2>${added}</section>
       <section class="card"><h2 class="card-h">Warnings · ${s.warnings.length}</h2>${warn}</section></div>`;
   }
-  body += `<details class="log ${running ? 'log-live' : ''}" id="log-details"><summary>Full log <span class="muted">· ${plural(lines.length, 'line')}</span></summary><pre class="log-text" id="job-log">${esc(lines.join('\n'))}</pre></details>`;
+  body += `<details class="log ${running ? 'log-live' : ''}" id="log-details"><summary>Full log <span class="muted" id="log-count">· ${plural(lines.length, 'line')}</span></summary><pre class="log-text" id="job-log">${withLog ? esc(lines.join('\n')) : ''}</pre></details>`;
   if (ok && isSync) body += '<p class="muted" style="margin:0">Your device picks up these changes the next time Round Sync or Syncthing runs.</p>';
 
   return `${subbarHtml(`/ ${job.slot} / ${kindName}`)}<div class="page">
-    <section class="hero"><div class="hero-l">${iconHtml}<div><h1>${title}</h1><p>${esc(sub)}</p></div></div><div class="actions">${actions}</div></section>
+    <section class="hero"><div class="hero-l">${iconHtml}<div><h1 id="job-title">${title}</h1><p id="job-sub">${esc(sub)}</p></div></div><div class="actions" id="job-actions">${actions}</div></section>
     ${body}</div>`;
 }
 
@@ -825,28 +858,52 @@ function estimateHtml(est) {
 
 // ── Optimize status (started elsewhere / after refresh) ──────────────────────
 async function renderOptimizeStatus() {
+  // Drawn once; each poll appends only new log text (?offset=) and swaps the
+  // header only when the state changes, so you can scroll a long log freely.
+  let offset = '';          // empty: first call returns the last 1,000 lines
+  let shownState = null;
+  let shownActions = null;
+  const heroFor = (st) => {
+    if (!st) return { key: 'none', html: `<span class="hero-icon ok">${icon('check')}</span><div><h1>No optimization running</h1><p>Nothing to show right now.</p></div>` };
+    if (st.state === 'running') {
+      return { key: 'running', html: `<span class="hero-icon run"><span class="spinner"></span></span><div><h1 id="opt-title">Optimizing ${esc(st.slot)}…</h1><p id="opt-sub"></p></div>` };
+    }
+    const label = st.state === 'interrupted' ? 'Optimization was interrupted' : st.cancelled ? 'Optimization canceled' : 'Optimization complete';
+    return { key: `${st.state}|${st.cancelled}|${st.final_failed}`, html: `<span class="hero-icon ${st.state === 'interrupted' || st.final_failed ? 'bad' : 'ok'}">${icon(st.state === 'interrupted' ? 'alert' : 'check')}</span><div><h1>${label}</h1><p>${st.final_failed ? plural(st.final_failed, 'file') + ' failed — see log' : 'Finished files are kept.'}</p></div>` };
+  };
+  const actionsFor = (st) => {
+    if (!st) return '<a class="btn primary" href="#/">Back to queue</a>';
+    if (st.state === 'running') {
+      return (st.cancel_requested ? '<span class="pill warn">Stopping after the current file…</span>' : `<button class="btn" data-act="opt-cancel">${icon('stop')}Stop</button>`)
+        + '<a class="btn" href="#/">Back (keeps running)</a>';
+    }
+    return '<button class="btn" data-act="dismiss-opt">Dismiss</button><a class="btn primary" href="#/">Back to queue</a>';
+  };
+  $('#app').innerHTML = `${subbarHtml('/ Optimize')}<div class="page"><section class="hero"><div class="hero-l" id="opt-hero"></div><div class="actions" id="opt-actions"></div></section>
+    <details class="log log-live" open><summary>Optimizer log</summary><pre class="log-text" id="job-log"></pre></details></div>`;
   const draw = async () => {
     let r;
-    try { r = await api('GET', '/api/optimize/log'); } catch (e) { return; }
+    try { r = await api('GET', `/api/optimize/log?offset=${offset}`); } catch (e) { return; }
+    if (!$('#opt-hero')) { clearInterval(S.timers.poll); return; }   // navigated away
     const st = r.status;
-    let hero, actions = '';
-    if (!st) {
-      hero = `<span class="hero-icon ok">${icon('check')}</span><div><h1>No optimization running</h1><p>Nothing to show right now.</p></div>`;
-      actions = '<a class="btn primary" href="#/">Back to queue</a>';
-    } else if (st.state === 'running') {
-      hero = `<span class="hero-icon run"><span class="spinner"></span></span><div><h1>Optimizing ${esc(st.slot)}…</h1><p>${esc(st.current_item || '')} · ${st.transcoded || 0} done, ${st.failed || 0} failed</p></div>`;
-      actions = st.cancel_requested
-        ? '<span class="pill warn">Stopping after the current file…</span>'
-        : `<button class="btn" data-act="opt-cancel">${icon('stop')}Stop</button>`;
-      actions += '<a class="btn" href="#/">Back (keeps running)</a>';
-    } else {
-      const label = st.state === 'interrupted' ? 'Optimization was interrupted' : st.cancelled ? 'Optimization canceled' : 'Optimization complete';
-      hero = `<span class="hero-icon ${st.state === 'interrupted' || st.final_failed ? 'bad' : 'ok'}">${icon(st.state === 'interrupted' ? 'alert' : 'check')}</span><div><h1>${label}</h1><p>${st.final_failed ? plural(st.final_failed, 'file') + ' failed — see log' : 'Finished files are kept.'}</p></div>`;
-      actions = '<button class="btn" data-act="dismiss-opt">Dismiss</button><a class="btn primary" href="#/">Back to queue</a>';
+    const hero = heroFor(st);
+    if (hero.key !== shownState) { $('#opt-hero').innerHTML = hero.html; shownState = hero.key; }
+    const sub = $('#opt-sub');
+    if (sub && st) {
+      const txt = `${st.current_item || ''} · ${st.transcoded || 0} done, ${st.failed || 0} failed`;
+      if (sub.textContent !== txt) sub.textContent = txt;
     }
-    $('#app').innerHTML = `${subbarHtml('/ Optimize')}<div class="page"><section class="hero"><div class="hero-l">${hero}</div><div class="actions">${actions}</div></section>
-      <details class="log log-live" open><summary>Optimizer log</summary><pre class="log-text" id="job-log">${esc(r.log || 'No log yet.')}</pre></details></div>`;
-    const l = $('#job-log'); if (l) l.scrollTop = l.scrollHeight;
+    const acts = actionsFor(st);
+    if (acts !== shownActions) { $('#opt-actions').innerHTML = acts; shownActions = acts; }
+    const logEl = $('#job-log');
+    if (r.reset) {
+      logEl.textContent = r.text || 'No log yet.';
+      logEl.scrollTop = logEl.scrollHeight;
+    } else if (r.text) {
+      if (logEl.textContent === 'No log yet.') logEl.textContent = '';
+      appendLog(logEl, r.text);
+    }
+    offset = r.offset;
     if (!st || st.state !== 'running') clearInterval(S.timers.poll);
   };
   await draw();
