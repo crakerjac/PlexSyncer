@@ -219,3 +219,28 @@ def test_web_parsers():
     assert s['quality_pending'] == 3
     assert web.parse_estimate(['x', '[ESTIMATE] files=4 video_secs=5280']) == {'files': 4, 'video_secs': 5280}
     assert web.parse_estimate(['nothing']) is None
+
+
+def test_optimize_slot_numbers_files_x_of_y(tmp_path, monkeypatch, capsys):
+    """Every file to transcode is numbered [i/N] and the status file tracks it."""
+    import plex_optimize as po
+    items = {str(rk): (_movie(rk, f'Big {rk}', _media(1080, 8000)), f'/src/big{rk}.mkv', 'h264', _media(1080, 8000))
+             for rk in (1, 2, 3)}
+    items['9'] = (_movie(9, 'Small', _media(480, 1200)), '/src/small.mp4', 'h264', _media(480, 1200))
+    statuses = []
+    monkeypatch.setattr(po, 'write_status', lambda root, **kw: statuses.append(kw))
+    monkeypatch.setattr(po, 'record_speed', lambda *a, **k: None)
+
+    def fake_transcode(src, dst, *a, **k):
+        open(dst, 'w').close()
+        return True
+    monkeypatch.setattr(po, 'transcode_file', fake_transcode)
+    r = po.optimize_slot('Kids', None, {'sync_root': str(tmp_path)}, dry_run=False, sync_root=str(tmp_path),
+                         config={'max_quality': '480p-1500'}, all_items=items)
+    out = capsys.readouterr().out
+    assert len(r['transcoded']) == 3 and [i['rk'] for i in r['compatible']] == ['9']
+    assert '3 file(s) to transcode' in out
+    assert [line.split('Transcoding:')[0].strip() for line in out.splitlines() if 'Transcoding:' in line] == \
+        ['⚡ [1/3]', '⚡ [2/3]', '⚡ [3/3]']
+    progress = [(s['current_index'], s['total']) for s in statuses if 'current_index' in s]
+    assert progress == [(1, 3), (2, 3), (3, 3)]

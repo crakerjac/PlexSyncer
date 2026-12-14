@@ -742,6 +742,7 @@ def optimize_slot(slot_name: str, plex: PlexServer, plex_cfg: dict,
     failed       = []
     skipped      = []   # incompatible, but codec optimization is off
     targets      = []   # (dir, rk) for every item routed to a cache dir
+    work         = []   # items still to transcode (filled by the first pass)
 
     for rk, (item, src_path, codec, media) in all_items.items():
         codec_lower = (codec or '').lower()
@@ -778,6 +779,15 @@ def optimize_slot(slot_name: str, plex: PlexServer, plex_cfg: dict,
         if dry_run:
             print(f'  ⚠ Would transcode: {label}  [{desc}]')
             continue
+        work.append((entry, item, src_path, media, target_dir, opt_path, kind, is_incompat, label, desc))
+
+    # Second pass: transcode. Splitting the scan from the encoding means the total
+    # is known up front, so every file is numbered "[i/N]" in the log and the
+    # status file carries current_index/total for the UI's "File i of N".
+    if work:
+        print(f'\n  {len(work)} file(s) to transcode')
+    for i, (entry, item, src_path, media, target_dir, opt_path, kind, is_incompat, label, desc) in enumerate(work, 1):
+        pos = f'[{i}/{len(work)}]'
 
         # Once cancelled, keep walking the list WITHOUT transcoding. This lets
         # us report exactly how many items were left unoptimized, and records
@@ -787,18 +797,19 @@ def optimize_slot(slot_name: str, plex: PlexServer, plex_cfg: dict,
             if _check_cancel():
                 if not _was_cancelled:
                     print('\n[CANCELLED] Cancel requested — stopping.')
-                print(f'  ↷ Not optimized (canceled): {label}  [{desc}]')
+                print(f'  ↷ {pos} Not optimized (canceled): {label}  [{desc}]')
                 continue
 
         # Transcode
-        print(f'  ⚡ Transcoding: {label}  [{desc}]')
+        print(f'  ⚡ {pos} Transcoding: {label}  [{desc}]')
         src_size = os.path.getsize(src_path) / 1024 / 1024 if os.path.exists(src_path) else 0
         print(f'    Source: {os.path.basename(src_path)}  ({src_size:.1f} MB)')
 
         if sync_root:
             write_status(sync_root,
                 current_item=label,
-                current_index=len(transcoded) + len(failed) + 1,
+                current_index=i,
+                total=len(work),
                 transcoded=len(transcoded),
                 failed=len(failed),
                 updated=datetime.now(timezone.utc).isoformat(),

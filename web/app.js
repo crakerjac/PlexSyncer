@@ -54,6 +54,23 @@ function pendingCallout(info, short) {
   return `<div class="callout">${icon('bolt')}<span>${msg} <button data-act="optimize">${short ? 'Optimize' : 'Optimize them'}</button></span></div>`;
 }
 
+const fmtElapsed = (secs) => (secs < 90 ? `${Math.round(secs)} s` : secs < 5400 ? `${Math.round(secs / 60)} min` : `${(secs / 3600).toFixed(1)} h`);
+
+// "File i of N": the optimizer numbers each file "[i/N]" in its log (and writes
+// current_index/total to its status file). Latest marker wins.
+const PROGRESS_RE = /\[(\d+)\/(\d+)\] (?:Transcoding|Not optimized)/;
+function progressFromLines(lines) {
+  for (let k = lines.length - 1; k >= 0; k--) {
+    const m = PROGRESS_RE.exec(lines[k]);
+    if (m) return { i: Number(m[1]), n: Number(m[2]) };
+  }
+  return null;
+}
+function progressBar(i, n) {
+  const done = Math.max(0, i - 1);   // files finished before the current one
+  return `<div class="progress" role="progressbar" aria-label="Files optimized" aria-valuemin="0" aria-valuemax="${n}" aria-valuenow="${done}"><span style="width:${(done / n * 100).toFixed(1)}%"></span></div>`;
+}
+
 function ago(iso) {
   if (!iso) return '';
   const s = (Date.now() - new Date(iso).getTime()) / 1000;
@@ -221,7 +238,7 @@ function bannersHtml() {
   const st = a.optimize_status;
   if (st && !(a.running_job && a.running_job.kind.startsWith('optimize'))) {
     if (st.state === 'running') {
-      out.push(`<div class="banner warn">${icon('bolt')}<div class="grow"><b>Optimizing ${esc(st.slot)}</b> — ${esc(st.current_item || '…')}<div class="sub">${st.transcoded || 0} done, ${st.failed || 0} failed · started ${esc((st.started || '').slice(0, 16).replace('T', ' '))} UTC</div></div><a class="btn sm" href="#/optimize">View progress</a></div>`);
+      out.push(`<div class="banner warn">${icon('bolt')}<div class="grow"><b>Optimizing ${esc(st.slot)}</b>${st.total ? ` — file ${st.current_index || 0} of ${st.total}` : ''}: ${esc(st.current_item || '…')}<div class="sub">${st.transcoded || 0} done, ${st.failed || 0} failed · started ${esc((st.started || '').slice(0, 16).replace('T', ' '))} UTC</div></div><a class="btn sm" href="#/optimize">View progress</a></div>`);
     } else if (st.state === 'interrupted') {
       out.push(`<div class="banner warn">${icon('alert')}<div class="grow"><b>Last optimization was interrupted</b><div class="sub">Finished files are kept. Run Optimize again to resume.</div></div><a class="btn sm" href="#/optimize">View log</a><button class="btn sm ghost" data-act="dismiss-opt">Dismiss</button></div>`);
     } else if (st.state === 'complete') {
@@ -759,7 +776,7 @@ async function renderJob(id) {
       if (n && o && o.textContent !== n.textContent) o.textContent = n.textContent;
     }
     // …then blocks that change rarely, only when they actually differ.
-    for (const id of ['job-actions', 'job-steps']) {
+    for (const id of ['job-actions', 'job-steps', 'job-progress']) {
       const n = tpl.content.getElementById(id); const o = document.getElementById(id);
       if (n && o && o.innerHTML !== n.innerHTML) o.innerHTML = n.innerHTML;
     }
@@ -806,7 +823,9 @@ function jobHtml(job, lines, withLog = true) {
   let title, sub, iconHtml;
   if (running) {
     title = { sync: `Syncing ${slot}…`, optimize_scan: `Checking ${slot} for files that may not play…`, optimize: `Optimizing ${slot}…`, optimize_sync: `Optimizing & syncing ${slot}…` }[job.kind];
-    sub = `Running for ${Math.round(job.seconds)} s · ${plural(lines.length, 'line')} of output`;
+    const p = job.kind.startsWith('optimize') && job.kind !== 'optimize_scan' ? progressFromLines(lines) : null;
+    sub = p ? `File ${p.i} of ${p.n} · running for ${fmtElapsed(job.seconds)}`
+      : `Running for ${fmtElapsed(job.seconds)} · ${plural(lines.length, 'line')} of output`;
     iconHtml = '<span class="hero-icon run"><span class="spinner"></span></span>';
   } else if (ok) {
     title = isSync ? `${slot} is up to date` : job.kind === 'optimize_scan' ? 'Codec check finished' : 'Optimization finished';
@@ -832,6 +851,10 @@ function jobHtml(job, lines, withLog = true) {
   }
 
   let body = '';
+  if (running && (job.kind === 'optimize' || job.kind === 'optimize_sync')) {
+    const p = progressFromLines(lines);
+    body += `<div id="job-progress">${p ? progressBar(p.i, p.n) : ''}</div>`;
+  }
   if (isSync) body += `<div id="job-steps">${stepsHtml(lines, job.done, s)}</div>`;
   if (!running && job.kind === 'optimize_scan' && ok) body += estimateHtml(job.estimate);
   if (!running && job.kind === 'optimize_scan' && !optimizeEnabled(job.slot)) {
@@ -909,7 +932,7 @@ async function renderOptimizeStatus() {
     }
     return '<button class="btn" data-act="dismiss-opt">Dismiss</button><a class="btn primary" href="#/">Back to queue</a>';
   };
-  $('#app').innerHTML = `${subbarHtml('/ Optimize')}<div class="page"><section class="hero"><div class="hero-l" id="opt-hero"></div><div class="actions" id="opt-actions"></div></section>
+  $('#app').innerHTML = `${subbarHtml('/ Optimize')}<div class="page"><section class="hero"><div class="hero-l" id="opt-hero"></div><div class="actions" id="opt-actions"></div></section><div id="opt-progress"></div>
     <details class="log log-live" open><summary>Optimizer log</summary><pre class="log-text" id="job-log"></pre></details></div>`;
   const draw = async () => {
     let r;
@@ -920,9 +943,12 @@ async function renderOptimizeStatus() {
     if (hero.key !== shownState) { $('#opt-hero').innerHTML = hero.html; shownState = hero.key; }
     const sub = $('#opt-sub');
     if (sub && st) {
-      const txt = `${st.current_item || ''} · ${st.transcoded || 0} done, ${st.failed || 0} failed`;
+      const pos = st.total ? `File ${st.current_index || 0} of ${st.total} · ` : '';
+      const txt = `${pos}${st.current_item || ''} · ${st.transcoded || 0} done, ${st.failed || 0} failed`;
       if (sub.textContent !== txt) sub.textContent = txt;
     }
+    const bar = st && st.state === 'running' && st.total ? progressBar(st.current_index || 1, st.total) : '';
+    if ($('#opt-progress').innerHTML !== bar) $('#opt-progress').innerHTML = bar;
     const acts = actionsFor(st);
     if (acts !== shownActions) { $('#opt-actions').innerHTML = acts; shownActions = acts; }
     const logEl = $('#job-log');

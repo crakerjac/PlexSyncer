@@ -180,6 +180,8 @@ select.input { appearance: none; padding-right: 32px; background: var(--bg) url(
 .meter { height: 8px; border-radius: 4px; background: var(--raised); display: flex; overflow: hidden; }
 .meter span { background: var(--accent); }
 .meter span.over { background: var(--danger); }
+.progress { height: 6px; border-radius: 3px; background: var(--raised); overflow: hidden; }
+.progress span { display: block; height: 100%; background: var(--accent); transition: width .4s; }
 .meter-label { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--muted); margin-top: 8px; }
 .meter-label b { color: var(--text); font-weight: 500; }
 .q-body { padding: 4px 12px 12px; }
