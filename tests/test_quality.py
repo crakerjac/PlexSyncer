@@ -417,3 +417,24 @@ def test_ten_bit_gets_a_hardware_friendly_copy_unless_hdr(tmp_path, monkeypatch,
     hs.sync_slot_dir(str(tmp_path / 'Tab'), {'3': (items['3'][0], str(f2), 'mkv')}, 'sid', 'NAS',
                      optimized_dir=str(tmp_path / '_optimized'), preset=P720, quality_dir=qdir)
     assert '[QUALITY]' not in capsys.readouterr().out
+
+
+def test_audit_classifies_existing_copies(tmp_path):
+    """scripts/audit_optimized.py: REDO a copy aimed above its source, DROP one
+    whose source now fits or is 10-bit HDR, KEEP one that's still right."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        'audit_optimized', os.path.join(os.path.dirname(__file__), '..', 'scripts', 'audit_optimized.py'))
+    audit = importlib.util.module_from_spec(spec); spec.loader.exec_module(audit)
+    def copy(name, mb):
+        p = tmp_path / name; p.touch(); os.truncate(p, int(mb * 2**20)); return str(p)   # sparse
+    secs = 1320
+    sponge = _item(1, 'SpongeBob', _ver(512, 368, 1200, 99 * 2**20, codec='mpeg4'))
+    sponge.duration = secs * 1000
+    assert audit.classify(sponge, P480, copy('a.mp4', 210), False)[0] == 'REDO'
+    sunshine = _item(2, 'Eternal Sunshine', _ver(1920, 1040, 1994, 1539 * 2**20))
+    assert audit.classify(sunshine, P720, copy('b.mp4', 1918), False)[0] == 'DROP'
+    obs = _item(3, 'Obsession', _ver(1624, 1080, 2400, 1865 * 2**20, codec='hevc', profile='main 10'))
+    obs.duration = 6_518_000
+    assert audit.classify(obs, P720, copy('c.mp4', 1900), False)[0] == 'KEEP'
+    assert audit.classify(obs, P720, copy('d.mp4', 1969), True) == ('DROP', 'source is 10-bit HDR: original kept')
