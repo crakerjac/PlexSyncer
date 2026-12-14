@@ -29,6 +29,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from flask import Flask, abort, jsonify, request, send_from_directory
+from werkzeug.exceptions import HTTPException
 
 from quality_presets import QUALITY_PRESETS, parse_ffmpeg_env
 
@@ -581,6 +582,97 @@ def start_job(kind: str, slot: str) -> Job:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# QUEUED SYNCS — "Save & sync when free"
+# ══════════════════════════════════════════════════════════════════════════════
+# While another run holds the lock (a UI job, cron, the webhook, or an optimizer
+# started elsewhere) a device's sync can't start. Instead of making the user wait,
+# the UI queues it here; a watcher thread starts it as soon as the lock is free.
+# Kept on disk so a queued sync survives a service restart.
+
+PENDING_FILE  = os.path.join(STATE_DIR, 'pending_syncs.json')
+_pending      = []               # slot names, oldest first
+_pending_lock = threading.Lock()
+_watcher      = None
+WATCH_SECS    = 10
+
+
+def _load_pending() -> None:
+    try:
+        with open(PENDING_FILE, encoding='utf-8') as f:
+            names = json.load(f)
+    except (OSError, ValueError):
+        names = []
+    with _pending_lock:
+        _pending[:] = [n for n in names if isinstance(n, str) and n in list_slots()]
+
+
+def _save_pending() -> None:
+    os.makedirs(STATE_DIR, exist_ok=True)
+    _write_json(PENDING_FILE, list(_pending))
+
+
+def is_busy() -> bool:
+    """Something would block a sync from starting right now."""
+    if any(not j.done and j.kind != 'optimize_scan' for j in _jobs.values()):
+        return True
+    st = read_optimize_status()
+    return is_locked() or bool(st and st.get('state') == 'running')
+
+
+def queue_sync(slot: str) -> None:
+    with _pending_lock:
+        if slot not in _pending:
+            _pending.append(slot)
+            _save_pending()
+    _ensure_watcher()
+
+
+def unqueue_sync(slot: str) -> None:
+    with _pending_lock:
+        if slot in _pending:
+            _pending.remove(slot)
+            _save_pending()
+
+
+def run_pending_once() -> Optional[str]:
+    """Start the oldest queued sync if nothing is running. Returns the slot started."""
+    if is_busy():
+        return None
+    with _pending_lock:
+        while _pending and _pending[0] not in list_slots():   # device deleted meanwhile
+            _pending.pop(0)
+        if not _pending:
+            _save_pending()
+            return None
+        slot = _pending[0]
+    try:
+        start_job('sync', slot)
+    except HTTPException:            # lost a race with cron/webhook: try next round
+        return None
+    with _pending_lock:
+        if slot in _pending:
+            _pending.remove(slot)
+        _save_pending()
+    return slot
+
+
+def _watch_loop() -> None:
+    while True:
+        time.sleep(WATCH_SECS)
+        try:
+            run_pending_once()
+        except Exception as e:  # noqa: BLE001 — never let the watcher die
+            print(f'[WARNING] queued sync watcher: {e}', flush=True)
+
+
+def _ensure_watcher() -> None:
+    global _watcher
+    if _watcher is None or not _watcher.is_alive():
+        _watcher = threading.Thread(target=_watch_loop, daemon=True, name='pending-syncs')
+        _watcher.start()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # API
 # ══════════════════════════════════════════════════════════════════════════════
 
@@ -611,6 +703,7 @@ def _slot_summary(slot: str) -> dict:
         'last_sync': {k: last.get(k) for k in ('finished', 'incompatible', 'quality_pending',
                                                'manifest_items')}
                      if last else None,
+        'sync_pending': slot in _pending,
     }
 
 
@@ -620,6 +713,7 @@ def api_state():
     cfg = load_plex_config()
     running = next((j.to_dict(len(j.lines)) for j in _jobs.values() if not j.done), None)
     return jsonify({
+        'busy': is_busy(),
         'version': VERSION,
         'connected': admin is not None,
         'server_name': getattr(admin, 'friendlyName', '') if admin else '',
@@ -751,6 +845,7 @@ def api_slot_delete(slot):
     if slot not in list_slots():
         abort(404, 'Device not found')
     os.remove(_slot_path(slot))
+    unqueue_sync(slot)
     try:
         os.remove(_state_path(slot))
     except OSError:
@@ -850,6 +945,21 @@ def api_job(job_id):
     return jsonify(job.to_dict(int(request.args.get('since', 0))))
 
 
+@app.post('/api/slots/<slot>/sync-later')
+def api_sync_later(slot):
+    if slot not in list_slots():
+        abort(404, 'Device not found')
+    queue_sync(slot)
+    started = run_pending_once()      # free already? start now instead of in 10 s
+    return jsonify({'queued': started != slot, 'started': started == slot})
+
+
+@app.delete('/api/slots/<slot>/sync-later')
+def api_sync_later_cancel(slot):
+    unqueue_sync(slot)
+    return jsonify({'queued': False})
+
+
 @app.post('/api/optimize/cancel')
 def api_optimize_cancel():
     d = _optimize_dir()
@@ -907,6 +1017,10 @@ def main():
         app.run(host=args.host, port=args.port, debug=True)
         return
     from waitress import serve
+    _load_pending()
+    if _pending:
+        print(f'Queued syncs waiting for a free slot: {", ".join(_pending)}')
+        _ensure_watcher()
     print(f'PlexSyncer {VERSION} — http://{args.host}:{args.port}')
     serve(app, host=args.host, port=args.port, threads=8)
 

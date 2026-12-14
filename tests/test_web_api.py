@@ -192,3 +192,58 @@ def test_parse_sync_output():
     assert s['manifest_items'] == 42 and s['subs_new'] == 1
     assert len(s['added']) == 1 and s['added'][0]['mb'] == 4210.6
     assert s['warnings'] == ['[WARNING] Show not found: "Nope"']
+
+
+def test_sync_later_waits_until_free(client, monkeypatch):
+    import plexsyncer_web as web
+    c, configs = client
+    monkeypatch.setattr(web, 'PENDING_FILE', str(configs / '_state' / 'pending_syncs.json'))
+    monkeypatch.setattr(web, '_ensure_watcher', lambda: None)   # drive it by hand
+    web._pending.clear()
+    started = []
+    monkeypatch.setattr(web, 'start_job', lambda kind, slot: started.append((kind, slot)))
+    busy = {'v': True}
+    monkeypatch.setattr(web, 'is_busy', lambda: busy['v'])
+
+    r = c.post('/api/slots/Pixel8/sync-later').get_json()
+    assert r == {'queued': True, 'started': False} and not started
+    assert json.loads((configs / '_state' / 'pending_syncs.json').read_text()) == ['Pixel8']
+    assert c.get('/api/slots/Pixel8').get_json()['sync_pending'] is True
+
+    assert web.run_pending_once() is None            # still busy: nothing starts
+    busy['v'] = False
+    assert web.run_pending_once() == 'Pixel8'
+    assert started == [('sync', 'Pixel8')]
+    assert web._pending == [] and json.loads((configs / '_state' / 'pending_syncs.json').read_text()) == []
+
+
+def test_sync_later_starts_now_when_free_and_cancel(client, monkeypatch):
+    import plexsyncer_web as web
+    c, configs = client
+    monkeypatch.setattr(web, 'PENDING_FILE', str(configs / '_state' / 'pending_syncs.json'))
+    monkeypatch.setattr(web, '_ensure_watcher', lambda: None)
+    web._pending.clear()
+    started = []
+    monkeypatch.setattr(web, 'start_job', lambda kind, slot: started.append(slot))
+    monkeypatch.setattr(web, 'is_busy', lambda: False)
+    assert c.post('/api/slots/Pixel8/sync-later').get_json() == {'queued': False, 'started': True}
+    assert started == ['Pixel8']
+
+    monkeypatch.setattr(web, 'is_busy', lambda: True)
+    c.post('/api/slots/Pixel8/sync-later')
+    assert c.delete('/api/slots/Pixel8/sync-later').get_json() == {'queued': False}
+    assert web._pending == []
+    c.post('/api/slots/Pixel8/sync-later')
+    c.delete('/api/slots/Pixel8')                     # deleting the device drops it too
+    assert web._pending == []
+
+
+def test_queued_sync_survives_restart(client, monkeypatch):
+    import plexsyncer_web as web
+    c, configs = client
+    path = configs / '_state' / 'pending_syncs.json'
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps(['Pixel8', 'Gone-Device']))
+    monkeypatch.setattr(web, 'PENDING_FILE', str(path))
+    web._load_pending()
+    assert web._pending == ['Pixel8']                  # unknown devices are dropped

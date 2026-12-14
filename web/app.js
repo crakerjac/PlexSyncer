@@ -150,6 +150,7 @@ async function refreshState() {
     const d = $('#devices'); if (d) d.outerHTML = devicesHtml();
     const b = $('#banners'); if (b) b.innerHTML = bannersHtml();
     renderQueue();
+    renderMobileBar();
   }
 }
 
@@ -607,12 +608,39 @@ function renderQueue() {
       ${meter}
     </div>
     <div class="q-foot">
-      <button class="btn primary big" data-act="sync" ${S.app.running_job ? 'disabled' : ''}>${icon('sync')}Save &amp; sync</button>
+      ${syncButton(info, true)}
+      ${pendingNote(info)}
       <div class="q-meta"><button class="link-btn" data-act="save" ${S.dirty ? '' : 'disabled'}>Save without syncing</button>${n ? `<button class="link-btn" data-act="clear">Clear queue</button>` : ''}<span>${esc(last)}</span></div>
       ${pendingCallout(info, false)}
     </div>
     <div class="q-body">${n ? group('Shows', 'show', shows) + group('Movies', 'movie', movies) + group('Playlists', 'playlist', pls)
       : '<div class="empty" style="padding:32px 8px"><h3>Queue is empty</h3><p>Tick shows, movies or playlists in the library to add them.</p></div>'}</div>`;
+}
+
+// Main action. While another run holds the lock (a UI job, cron, the webhook or an
+// optimizer started elsewhere) a sync can't start, so the button saves now and
+// queues the sync; the server starts it as soon as the lock is free.
+const isBusy = () => !!(S.app.busy || S.app.running_job);
+function syncButton(info, withIcon) {
+  const ic = withIcon ? icon('sync') : '';
+  if (!isBusy()) return `<button class="btn primary big" data-act="sync">${ic}Save &amp; sync</button>`;
+  if (info.sync_pending && !S.dirty) return `<button class="btn big" disabled>${ic}Sync queued</button>`;
+  return `<button class="btn primary big" data-act="sync-later">${ic}Save &amp; sync when free</button>`;
+}
+function pendingNote(info) {
+  if (info.sync_pending) {
+    return `<div class="q-meta"><span>Sync queued: it starts when the current run finishes.</span><button class="link-btn" data-act="cancel-sync-later">Cancel</button></div>`;
+  }
+  return isBusy() ? '<div class="q-meta"><span>Another run is in progress. Your changes save now and the sync waits for it.</span></div>' : '';
+}
+
+async function syncLater(slot = S.slot) {
+  if (slot === S.slot && S.dirty && !(await save(true))) return;
+  try {
+    const r = await api('POST', `/api/slots/${encodeURIComponent(slot)}/sync-later`);
+    toast(r.started ? `Saved. ${slot} is syncing now.` : `Saved. ${slot} will sync when the current run finishes.`);
+  } catch (e) { toast(e.message, true); }
+  await refreshState(true);
 }
 
 function renderMobileBar() {
@@ -621,8 +649,9 @@ function renderMobileBar() {
   const info = slotInfo() || {};
   el.innerHTML = `
     ${pendingCallout(info, true)}
-    <div class="q-meta">${S.dirty ? '<span style="color:#F5C26B">● Unsaved changes</span>' : '<span>All changes saved</span>'}<span>${info.last_sync ? 'Last synced ' + esc(ago(info.last_sync.finished)) : ''}</span></div>
-    <button class="btn primary big" data-act="sync" ${S.app.running_job ? 'disabled' : ''}>Save &amp; sync</button>`;
+    <div class="q-meta">${S.dirty ? '<span style="color:#F5C26B">● Unsaved changes</span><button class="link-btn" data-act="save">Save only</button>' : '<span>All changes saved</span>'}<span>${info.last_sync ? 'Last synced ' + esc(ago(info.last_sync.finished)) : ''}</span></div>
+    ${pendingNote(info)}
+    ${syncButton(info, false)}`;
   // the phone letter rail stops just above this bar, whose height varies
   document.documentElement.style.setProperty('--bar-h', `${el.offsetHeight || 136}px`);
 }
@@ -666,6 +695,7 @@ async function startJob(kind, slot = S.slot) {
     const job = await api('POST', '/api/jobs', { kind, slot });
     location.hash = `#/job/${job.id}`;
   } catch (e) {
+    if (kind === 'sync' && /in progress/.test(e.message)) { await syncLater(slot); return; }
     toast(e.message, true);
   }
 }
@@ -1214,6 +1244,11 @@ document.addEventListener('click', async (e) => {
       break;
     case 'save': save(); break;
     case 'sync': startJob('sync'); break;
+    case 'sync-later': syncLater(); break;
+    case 'cancel-sync-later':
+      try { await api('DELETE', `/api/slots/${encodeURIComponent(S.slot)}/sync-later`); toast('Queued sync canceled'); } catch (err) { toast(err.message, true); }
+      await refreshState();
+      break;
     case 'optimize': startJob('optimize_scan'); break;
     case 'job': startJob(el.dataset.kind, el.dataset.slot); break;
     case 'opt-cancel':

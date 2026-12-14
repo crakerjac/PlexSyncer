@@ -341,4 +341,6 @@ pre.log-text { margin: 0; padding: 0 20px 18px; font: 12px/1.6 var(--mono); colo
   .two, .grid2 { grid-template-columns: minmax(0, 1fr); }
   .settings nav { display: none; }
   .footer { padding: 0 16px 24px; }
+  /* notifications sit above the fixed Save & sync bar instead of covering it */
+  #toasts { bottom: calc(var(--bar-h, 136px) + 12px); width: calc(100% - 32px); align-items: center; }
 }

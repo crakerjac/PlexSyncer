@@ -442,6 +442,7 @@ sudo journalctl -u plexsyncer -f
 | Last-sync summary | Stored in `configs/_state/{slot}.json` (git-ignored). Used for "last synced" and the optimize warning. |
 | Locking | Sync and optimize runs are wrapped in `flock -n /tmp/plexsyncer.lock`, the same lock cron and the webhook use, so runs never overlap. |
 | Background runs | Runs continue if you close the tab. Reopen the page to see progress. |
+| Queued syncs | While another run holds the lock (a UI job, cron, the webhook or an optimizer started elsewhere), **Save & sync** becomes **Save & sync when free**: changes save immediately and the sync starts automatically, within about 10 s of the lock freeing. Queued syncs are kept in `configs/_state/pending_syncs.json`, so they survive a service restart, and can be canceled from the queue. **Save only** (phone) / **Save without syncing** (desktop) is always available. |
 | API | JSON endpoints under `/api/` (state, libraries, slots, settings, jobs, optimize). |
 | Tests | `python3 -m pytest tests/` runs the API tests against a fake Plex server. |
 
